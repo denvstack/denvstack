@@ -1,0 +1,7 @@
+/denvstack
+/denvstack.exe
+/dist/
+.env
+*.age
+*.keychain-db
+.DS_Store

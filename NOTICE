@@ -1,0 +1,14 @@
+denvstack
+Copyright 2026 DenvStack
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Binary distributions also contain these third-party Go modules, each under the
+BSD 3-Clause licence. Their copyright notices and licence texts are reproduced
+in THIRD_PARTY_NOTICES.
+
+  filippo.io/age        v1.4.0   The age Authors, Google LLC, Filippo Valsorda
+  filippo.io/hpke       v0.4.0   The Go Authors
+  golang.org/x/crypto   v0.55.0  The Go Authors
+  golang.org/x/sys      v0.47.0  The Go Authors
+  golang.org/x/term     v0.45.0  The Go Authors
