@@ -1,6 +1,6 @@
 # denvstack P1: design to code
 
-_Author: Matew Makhatadze._ · client 0.2.1
+_Author: Matew Makhatadze._ · client 0.3.0
 
 How phase P1 ("identity") of the DenvStack developer client maps onto this code, and where the
 client makes a choice the protocol leaves open. The protocol itself (routes, error shape, proof of
@@ -27,6 +27,9 @@ does not repeat it.
 | `internal/config` | `config.toml` (no secret), file names | — |
 | `internal/fsutil` | atomic 0600 writes, lock file around refresh rotation | Refresh grace |
 | `internal/browser` | open the verification address without a shell | Transport rules |
+| `internal/wsrelay` | (0.3.0, not part of P1) the WebSocket client of the WireGuard-over-HTTPS relay: TLS, HTTP proxy CONNECT, the wstunnel 11.1.0 upgrade and framing | [VPN_OVER_HTTPS.md](VPN_OVER_HTTPS.md), "Protocol pin" |
+| `internal/vpnhttps` | (0.3.0, not part of P1) the loopback UDP worker, its settings and state files, and the per-user background service (launchd, systemd, Task Scheduler) | [VPN_OVER_HTTPS.md](VPN_OVER_HTTPS.md) |
+| `internal/testutil/fakerelay` | fake of the relay for tests (the real server is covered by `TestInteropWstunnel`) | [VPN_OVER_HTTPS.md](VPN_OVER_HTTPS.md), "The interop rule" |
 | `internal/testutil/fakeauth` | `httptest` fake of the protocol for tests: seals a real age challenge, checks the proof on every poll, implements the grace rule, can drop answers after processing | all |
 
 ## Flow to code
@@ -52,7 +55,7 @@ is `oauth_error`, falling back to `error`.
 
 Every sentence lives in one map, `cli.refusals`, read only by `cli.describeRefusal`; the only
 formatted one is `client_version_unsupported`, which names `details.minimum_client_version`
-("This denvstack (0.2.1) is too old; version X or later is needed."). Raw JSON is never shown.
+("This denvstack (0.3.0) is too old; version X or later is needed."). Raw JSON is never shown.
 A test checks that every device-state code has a sentence and prints exactly it end to end. The
 local action for each code is `cli.applyRefusal`, following PROTOCOL.md "Local wipe rules".
 

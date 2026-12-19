@@ -1,6 +1,6 @@
 # The device sign-in protocol
 
-_Author: Matew Makhatadze._ · client 0.2.1
+_Author: Matew Makhatadze._ · client 0.3.0
 
 What the `denvstack` client expects from a DenvStack face. The server half is the face's
 authentication service (auth-api 1.25.0 or later), which answers under `/api/auth/device/`. This

@@ -109,3 +109,18 @@ var wipeDevice = map[string]bool{
 	"device_revoked": true,
 	"device_expired": true,
 }
+
+// Sentences of `denvstack vpn https` (docs/VPN_OVER_HTTPS.md).
+const (
+	msgVPNNotConfigured = "VPN over HTTPS is not configured on this computer; run `denvstack vpn https configure` with the values your DenvStack VPN page shows (see `denvstack vpn https configure --help`)."
+	msgVPNForeign       = "A start helper from the DenvStack website (it runs wstunnel) is already installed under the same name; remove it first (the website's VPN page says how), then run this again."
+	msgVPNNoManager     = "this system has no per-user service manager (systemd --user), so the worker was started for this session only and will not start at logon"
+)
+
+func msgVPNPortBusy(listen string) string {
+	return fmt.Sprintf("UDP %s is already in use, most likely by another VPN-over-HTTPS helper (for example the wstunnel started by the website's start helper) or by a second `denvstack vpn https`; stop that one first, or choose another port with --listen and set the same Endpoint in the WireGuard profile.", listen)
+}
+
+func msgVPNReminder(listen string, mtu int) string {
+	return fmt.Sprintf("The WireGuard profile for this route needs `Endpoint = %s` and `MTU = %d`.", listen, mtu)
+}

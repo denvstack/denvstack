@@ -15,10 +15,14 @@ example `https://dev.denvstack.com`) through the browser, with a key that never 
 computer, so that later versions can hand that computer the secrets a project needs without
 anyone pasting them into `.env` files.
 
-**Status: phase P1, "identity" (0.2.1).** The client can sign a device in, show who it is signed
-in as, and sign out. **It cannot fetch, show or inject any secret yet**; that is phase P2. The
-server side is DenvStack's authentication service (auth-api 1.25.0 or later), which must have
-device sign-in switched on. The protocol is described in [docs/PROTOCOL.md](docs/PROTOCOL.md).
+**Status: phase P1, "identity", plus VPN over HTTPS (0.3.0).** The client can sign a device in,
+show who it is signed in as, and sign out. **It cannot fetch, show or inject any secret yet**;
+that is phase P2. The server side is DenvStack's authentication service (auth-api 1.25.0 or
+later), which must have device sign-in switched on. The protocol is described in
+[docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+Since 0.3.0 it also carries a WireGuard tunnel inside HTTPS, for networks that block WireGuard
+(`denvstack vpn https`, [below](#vpn-over-https)). That part needs no sign-in and no secret.
 
 ## How it keeps your secrets safe
 
@@ -51,6 +55,12 @@ The details, including what this does not protect against, are under "Threat not
 
 Binaries are static (no cgo). Other systems Go supports may build but are not tested.
 
+`denvstack vpn https` runs on the same systems; its background service is a LaunchAgent on
+macOS, a systemd user unit on Linux and a Scheduled Task on Windows, none of which needs
+administrator rights. The macOS and Linux services have been run for real; **the Windows task
+has not been run on a Windows computer yet** (see
+[docs/VPN_OVER_HTTPS.md](docs/VPN_OVER_HTTPS.md#what-has-been-tested)).
+
 ## Install
 
 ### From GitHub Releases
@@ -62,7 +72,7 @@ Download the archive for your system from
 SBOM per archive.
 
 ```bash
-V=0.2.1; OS=darwin; ARCH=arm64      # or linux / windows, amd64 / arm64
+V=0.3.0; OS=darwin; ARCH=arm64      # or linux / windows, amd64 / arm64
 B=https://github.com/denvstack/denvstack/releases/download/v$V
 curl -fLO $B/denvstack_${V}_${OS}_${ARCH}.tar.gz -fLO $B/checksums.txt
 grep "denvstack_${V}_${OS}_${ARCH}.tar.gz" checksums.txt | shasum -a 256 -c -
@@ -107,7 +117,8 @@ configuration already contains both, switched off until the repositories exist.
 ### Earlier versions
 
 0.2.0 and earlier were distributed privately and are not on GitHub Releases; 0.2.1 is the first
-public release.
+public release. If the releases page does not list 0.3.0 yet, it has not been published; use
+the newest version listed there.
 
 ## Build
 
@@ -125,7 +136,7 @@ done; done
 
 # Version and commit stamped at build time
 go build -trimpath -ldflags "-s -w \
-  -X github.com/denvstack/denvstack/internal/cli.Version=0.2.1 \
+  -X github.com/denvstack/denvstack/internal/cli.Version=0.3.0 \
   -X github.com/denvstack/denvstack/internal/cli.Commit=$(git rev-parse --short HEAD)" \
   -o denvstack ./cmd/denvstack
 ```
@@ -147,6 +158,7 @@ denvstack [--face URL] [--debug] <command> [flags]
   logout    [--forget-device]
   whoami
   device
+  vpn https configure|run|start|stop|status      (see "VPN over HTTPS")
   version
 ```
 
@@ -162,6 +174,7 @@ denvstack [--face URL] [--debug] <command> [flags]
 | `whoami` | Refreshes the session and asks the face who this device is: user, organisation, device, key, when it was approved and with which second factor, when the access token and the session end. | `POST /api/auth/device/token` (refresh), `GET /api/auth/device/session` |
 | `logout` | Tells the face to end the device session and deletes the local session. The device key is kept unless `--forget-device`. | `POST /api/auth/device/logout` |
 | `device` | Shows this device from local state only: name, face, device id, recipient, key fingerprint, protector, session end. | none |
+| `vpn https …` | Carries WireGuard inside HTTPS; see [VPN over HTTPS](#vpn-over-https). | the relay only, and only while WireGuard sends |
 | `version` | Prints the client version. | none |
 
 ### Exit codes
@@ -169,8 +182,8 @@ denvstack [--face URL] [--debug] <command> [flags]
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | Unexpected error, network failure or malformed answer |
-| 2 | Bad command line (including a missing or non-https face) |
+| 1 | Unexpected error, network failure or malformed answer; for `vpn https`: the local port is in use, the worker did not start or stop, or a website start helper holds the service name |
+| 2 | Bad command line (including a missing or non-https face); for `vpn https`: not configured yet |
 | 3 | Not signed in, or the code or the 12-hour session expired, or a refresh answer was lost twice: run `denvstack login` |
 | 4 | The device is revoked, suspended (including after a replayed refresh credential), expired or unknown, or the account is inactive |
 | 5 | Denied: the person denied the request, or the role or second factor no longer qualifies |
@@ -207,6 +220,43 @@ Every refusal is printed as one plain sentence on standard error.
 **Never approve a code you did not start yourself.** A code that arrives in a message or a link
 is a phishing attempt.
 
+## VPN over HTTPS
+
+For networks that block WireGuard (UDP dropped, or the handshake let through and the traffic
+filtered), `denvstack vpn https` carries the WireGuard tunnel inside one HTTPS connection (TLS on
+TCP 443) to DenvStack's relay. It replaces the separate `wstunnel` program of the website's
+start helper. WireGuard itself is unchanged: same key, same address, still end-to-end encrypted.
+The relay needs **no password, token or key**, and this part of the client needs no sign-in.
+
+```bash
+# once: the values your DenvStack VPN page shows (or --from-file with the face's JSON)
+denvstack vpn https configure --host <relay host> --path-prefix <prefix> --target <IP:port>
+
+denvstack vpn https start --install    # now, and at every logon; no administrator needed
+denvstack vpn https status             # running? connected since? bytes each way, last error
+denvstack vpn https stop --uninstall   # stop and remove the background service
+denvstack vpn https run                # or: in the foreground, until Ctrl-C
+```
+
+Then use a WireGuard profile for the same device with these two lines changed:
+`Endpoint = 127.0.0.1:51820` and `MTU = 1280`.
+
+- The worker listens on loopback only, connects when WireGuard sends its first packet, answers
+  the relay's pings, reconnects with a back-off (2 seconds up to 60) and closes the connection
+  cleanly on stop.
+- It uses the HTTP proxy named in the environment (`HTTPS_PROXY`), or one stored with
+  `configure --proxy`. TLS verification is always on; HTTPS only; redirects are refused.
+- The settings come from the face (`tcp_fallback` in `GET /api/cluster/vpn/me`). The client
+  cannot fetch them itself yet, because a device session is accepted only by the sign-in service
+  today; `configure` stores them once, so the worker starts at logon without a session.
+- If UDP port 51820 is taken (for example by the `wstunnel` from the website's helper), the
+  client says so in one sentence; it never replaces a helper it did not install.
+- The relay speaks the protocol of wstunnel 11.1.0; the client implements that subset of
+  WebSocket with the Go standard library, with no new dependency.
+
+Commands, proxies, files, troubleshooting, the protocol and what has been tested on each system
+are in [docs/VPN_OVER_HTTPS.md](docs/VPN_OVER_HTTPS.md).
+
 ## Where things are stored
 
 All in the per-user configuration directory, `os.UserConfigDir()/denvstack`:
@@ -226,6 +276,7 @@ All in the per-user configuration directory, `os.UserConfigDir()/denvstack`:
 | `device-key.age` | the device's private key (protector `file`) | age scrypt (passphrase) encryption, ASCII-armoured, mode 0600 |
 | `session.age` | the current refresh credential | sealed (age X25519) to this device's own key: reading it needs the unlocked key. Mode 0600. |
 | `session.lock` | present only while a command rotates the refresh credential | prevents two commands presenting the same single-use credential (which would suspend the device) |
+| `vpn-https.json`, `vpn-https.state.json`, `vpn-https.log` | the VPN-over-HTTPS settings, the running worker's state and its messages | No secret. Mode 0600. |
 
 `--protector auto` (the default) uses the OS key store when one is usable and otherwise a
 passphrase-protected file. With the file protector, `whoami` and `logout` ask for the passphrase
@@ -288,7 +339,9 @@ passphrase-protected file. With the file protector, `whoami` and `logout` ask fo
 | `golang.org/x/sys` | v0.47.0 | BSD-3-Clause | indirect, through age and x/term |
 
 Command-line parsing uses the standard library `flag` package; the configuration file uses a
-small flat TOML subset written by hand. No keychain library is used.
+small flat TOML subset written by hand. No keychain library is used. The WebSocket client of
+`vpn https` is the small subset the relay needs, written on the standard library; 0.3.0 adds no
+dependency.
 
 ## Security
 

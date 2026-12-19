@@ -39,10 +39,17 @@ network and no account. The protocol the client follows is described in
 [docs/PROTOCOL.md](docs/PROTOCOL.md) and its mapping to the code in
 [docs/DESIGN_TO_CODE.md](docs/DESIGN_TO_CODE.md).
 
+`denvstack vpn https` is tested against an in-process fake of the relay
+(`internal/testutil/fakerelay`) and, when `DENVSTACK_INTEROP_WSTUNNEL` names a wstunnel 11.1.0
+binary, against the real server (`TestInteropWstunnel`). A change to `internal/wsrelay` must
+pass the interop test; see "The interop rule" in
+[docs/VPN_OVER_HTTPS.md](docs/VPN_OVER_HTTPS.md).
+
 Rules the code keeps, and that a change must keep:
 
 - nothing printed or logged contains a token, a device code, the device proof, the key or the
-  passphrase (`TestNoSecretInOutput` checks this);
+  passphrase (`TestNoSecretInOutput` checks this), nor a proxy password or the relay's tunnel
+  descriptor (`TestVPNRunAndNoSecret`);
 - every refusal is one plain sentence, worded only in `internal/cli/errors.go`;
 - no new dependency without a good reason; when `go.mod` changes, update the dependency table in
   the README, `NOTICE` and `THIRD_PARTY_NOTICES`.

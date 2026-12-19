@@ -4,6 +4,51 @@ _Author: Matew Makhatadze._
 
 ## Unreleased
 
+## 0.3.0 (2026-12-19)
+
+Published on GitHub as v0.3.0. `denvstack vpn https` is new in this release; its Windows
+background task has not yet been run on a real Windows machine, and its settings come from
+`configure` for now.
+
+- **New: `denvstack vpn https`**, a native client for DenvStack's WireGuard-over-HTTPS relay, so
+  a network that blocks WireGuard needs no separate `wstunnel` program. Commands: `configure`,
+  `run` (foreground worker), `start [--install] [--listen]`, `stop [--uninstall]`,
+  `status [--json]`. See [docs/VPN_OVER_HTTPS.md](docs/VPN_OVER_HTTPS.md).
+  - The worker binds UDP on loopback only (default `127.0.0.1:51820`), dials the relay on the
+    first datagram, sends one datagram per WebSocket binary frame, answers the relay's pings,
+    replies to the last source seen, reconnects with a jittered back-off (2 s to 60 s; HTTP 400,
+    404 and 429 go straight to the longest wait), closes an idle connection after 5 minutes and
+    sends close code 1000 on stop.
+  - HTTP proxy `CONNECT` from the environment or from `configure --proxy`; TLS verification
+    always on; HTTPS and HTTP/1.1 only; redirects refused.
+  - Per-user background service without administrator rights: macOS LaunchAgent
+    `com.denvstack.vpn-https`, Linux systemd user unit `denvstack-vpn-https.service` (detached
+    process where there is no `systemd --user`), Windows logon Scheduled Task "DenvStack VPN
+    over HTTPS" with a detached windowless worker and a stop file. A start helper from the
+    website under the same name is never replaced or removed.
+  - Settings (relay host, port, path prefix, target, local port, MTU) are the face's
+    `tcp_fallback` object. The client cannot fetch it yet (a device session is accepted only by
+    the sign-in service), so `configure` takes flags or `--from-file` and caches them in
+    `vpn-https.json`; the worker starts at logon without a session. No credential exists for the
+    relay; nothing secret is printed or stored (`TestVPNRunAndNoSecret`).
+  - A clear sentence when the local port is taken, for example by the `wstunnel` of the
+    website's helper.
+  - The WebSocket subset (upgrade, frames with 7-, 16- and 64-bit lengths, ping/pong, close) is
+    written on the standard library. **No new dependency**; `NOTICE` and `THIRD_PARTY_NOTICES`
+    are unchanged.
+  - **Protocol pin: wstunnel 11.1.0.** Client frames carry the mask bit with a zero key, because
+    that server does not remove the mask from what it forwards (a random key would corrupt every
+    datagram). `TestInteropWstunnel` runs the client against the real server program; CI runs it
+    against the upstream 11.1.0 build pinned by SHA-256, with a 160-second idle hold. It must
+    pass against a new wstunnel version before the relay is upgraded.
+  - Tested for real: the relay on the development face (handshake and pings through the client),
+    the macOS LaunchAgent, the Linux systemd user unit (in a container). **The Windows task was
+    not run on Windows.**
+- `denvstack` now also stops cleanly on SIGTERM (what launchd and systemd send).
+- **Tests.** Three timing races in the `vpn https` tests are fixed (the fake relay now registers
+  a session before it answers the upgrade; two worker tests await the state instead of reading
+  it at once). They failed on a busy CI runner. No change to the client.
+
 - **Publishing.** The publication scan in `scripts/publish-github.sh` no longer stops on false
   positives. The age-key pattern now matches only a real-shaped identity (the prefix followed by
   58 upper-case bech32 characters), not the bare prefix in comments and test fixtures; one

@@ -1,5 +1,6 @@
-// Package cli implements the denvstack commands of phase P1 ("identity"):
-// login, logout, whoami, device and version.
+// Package cli implements the denvstack commands: phase P1 ("identity":
+// login, logout, whoami, device, version) and `vpn https`, the client of the
+// WireGuard-over-HTTPS relay.
 package cli
 
 import (
@@ -20,11 +21,12 @@ import (
 	"github.com/denvstack/denvstack/internal/browser"
 	"github.com/denvstack/denvstack/internal/config"
 	"github.com/denvstack/denvstack/internal/protector"
+	"github.com/denvstack/denvstack/internal/vpnhttps"
 )
 
 // Build information, set with -ldflags "-X …/internal/cli.Version=…".
 var (
-	Version = "0.2.1"
+	Version = "0.3.0"
 	Commit  = ""
 )
 
@@ -64,6 +66,18 @@ type Env struct {
 	// asks the protector package.
 	KeychainAvailable func() bool
 	Hostname          func() (string, error)
+	// VPNService returns the per-user service manager of `vpn https`; nil
+	// uses the platform's (launchd, systemd --user, Task Scheduler).
+	VPNService func() (vpnhttps.Service, error)
+	// VPNSpawn starts the detached worker; nil starts this program again.
+	VPNSpawn func(vpnhttps.Spec) (int, error)
+	// VPNTerminate signals the worker process to stop; nil sends SIGTERM
+	// where the system has it.
+	VPNTerminate func(pid int) error
+	// VPNWorker may adjust the worker before it runs (tests only).
+	VPNWorker func(*vpnhttps.Worker)
+	// Executable returns the path of this program; nil asks the OS.
+	Executable func() (string, error)
 }
 
 // DefaultEnv is the real environment.
@@ -91,7 +105,7 @@ func fail(code int, format string, args ...any) error {
 	return &exitError{code: code, msg: fmt.Sprintf(format, args...)}
 }
 
-const usage = `denvstack: DenvStack developer client (phase P1, identity)
+const usage = `denvstack: DenvStack developer client
 
 Usage:
   denvstack [--face URL] [--debug] <command> [flags]
@@ -101,6 +115,8 @@ Commands:
   logout    end the device session (--forget-device also deletes the device key)
   whoami    show who this device is signed in as (asks the face)
   device    show this device: name, key fingerprint, protector, session end
+  vpn https carry WireGuard inside HTTPS for networks that block it
+            (configure, run, start, stop, status; see "denvstack vpn https --help")
   version   print the client version
 
 Global flags:
@@ -145,6 +161,8 @@ func Run(ctx context.Context, args []string, env *Env) int {
 		err = a.whoami(ctx, cargs)
 	case "device":
 		err = a.device(ctx, cargs)
+	case "vpn":
+		err = a.vpn(ctx, cargs)
 	case "version":
 		err = a.version(cargs)
 	case "help", "-h", "--help":

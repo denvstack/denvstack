@@ -43,3 +43,28 @@ jobs:
           for os in linux windows darwin; do for arch in amd64 arm64; do
             CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -o /dev/null ./... || exit 1
           done; done
+
+  # The WireGuard-over-HTTPS client against the real wstunnel 11.1.0 server
+  # (docs/VPN_OVER_HTTPS.md, "The interop rule").
+  interop-wstunnel:
+    runs-on: ubuntu-latest
+    env:
+      WSTUNNEL_VERSION: "11.1.0"
+      WSTUNNEL_SHA256: "512edf4e7bb64fc133522220123514868fae75b5bae4124b53e396787276aa23"
+      DENVSTACK_INTEROP_HOLD: "160s"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: wstunnel server, pinned by checksum
+        run: |
+          f="wstunnel_${WSTUNNEL_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$f" "https://github.com/erebe/wstunnel/releases/download/v${WSTUNNEL_VERSION}/$f"
+          echo "${WSTUNNEL_SHA256}  $RUNNER_TEMP/$f" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/wstunnel" && tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP/wstunnel" wstunnel
+          chmod +x "$RUNNER_TEMP/wstunnel/wstunnel"
+      - name: interop
+        run: DENVSTACK_INTEROP_WSTUNNEL="$RUNNER_TEMP/wstunnel/wstunnel" go test ./internal/vpnhttps/ -run TestInteropWstunnel -v -count=1 -timeout 10m
