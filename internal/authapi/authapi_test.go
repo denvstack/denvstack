@@ -275,3 +275,39 @@ func TestRefreshSerialised(t *testing.T) {
 		t.Fatalf("%d refreshes in flight at once", peak)
 	}
 }
+
+func TestVPNFallback(t *testing.T) {
+	var gotAuth, gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth, gotPath = r.Header.Get("Authorization"), r.Method+" "+r.URL.Path
+		switch gotAuth {
+		case "Bearer good":
+			_, _ = w.Write([]byte(`{"success":true,"data":{"offered":true,"tcp_fallback":{"host":"connect.example.com","path_prefix":"p4f"}}}`))
+		case "Bearer off":
+			_, _ = w.Write([]byte(`{"success":true,"data":{"offered":false,"tcp_fallback":null}}`))
+		default:
+			w.WriteHeader(401)
+			_, _ = w.Write([]byte(`{"success":false,"error":"device_revoked","message":"x","data":null}`))
+		}
+	}))
+	defer srv.Close()
+	c, err := New(srv.URL, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb, err := c.VPNFallback(context.Background(), "good")
+	if err != nil || !fb.Offered || !strings.Contains(string(fb.TCPFallback), "connect.example.com") {
+		t.Fatalf("%+v %v", fb, err)
+	}
+	if gotPath != "GET /api/cluster/vpn/device/fallback" {
+		t.Fatalf("path %q", gotPath)
+	}
+	if fb, err = c.VPNFallback(context.Background(), "off"); err != nil || fb.Offered || string(fb.TCPFallback) != "null" {
+		t.Fatalf("%+v %v", fb, err)
+	}
+	// cluster-api's envelope: the device-state code is the top-level "error".
+	_, err = c.VPNFallback(context.Background(), "revoked")
+	if e, ok := AsError(err); !ok || e.Code != "device_revoked" || e.Status != 401 {
+		t.Fatalf("error %v", err)
+	}
+}

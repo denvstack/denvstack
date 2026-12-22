@@ -127,6 +127,15 @@ type Server struct {
 	// requests would.
 	StripProof bool
 
+	// Fallback is the `tcp_fallback` object GET /api/cluster/vpn/device/fallback
+	// answers (nil: the face does not offer VPN over HTTPS).
+	Fallback map[string]any
+	// FallbackError, if set, is the refusal of that route, with FallbackStatus.
+	FallbackError  string
+	FallbackStatus int
+	// NoFallbackRoute makes it answer 404, like a face older than the route.
+	NoFallbackRoute bool
+
 	LastCode      map[string]string // last /device/code body
 	Paths         []string          // "METHOD /path" of every request
 	Issued        []string          // every secret issued: device codes, proofs, access and refresh tokens
@@ -177,6 +186,7 @@ func New() *Server {
 	mux.HandleFunc("POST /api/auth/device/logout", s.logout)
 	mux.HandleFunc("GET /api/auth/device/session", s.session)
 	mux.HandleFunc("GET /api/auth/device/client-policy", s.policy)
+	mux.HandleFunc("GET /api/cluster/vpn/device/fallback", s.fallback)
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.Paths = append(s.Paths, r.Method+" "+r.URL.Path)
@@ -578,6 +588,46 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 		"amr": []string{"pwd", "otp"}, "mfa_time": mfa, "auth_time": 1765350060,
 		"exp": 1765350600, "session_expires_at": dev.SessionEnd.UTC().Format("2006-01-02T15:04:05Z"),
 	}})
+}
+
+// fallback is cluster-api's GET /api/cluster/vpn/device/fallback: the relay
+// settings for a device access token, refused in cluster-api's envelope (the
+// code is the top-level "error"; there is no errors[] and no oauth_error).
+func (s *Server) fallback(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	refuse := func(status int, code string) {
+		writeJSON(w, status, map[string]any{"success": false, "error": code,
+			"message": "refused", "data": nil})
+	}
+	if s.NoFallbackRoute {
+		writeJSON(w, 404, map[string]any{"error": "Not Found"})
+		return
+	}
+	if s.FallbackError != "" {
+		refuse(s.FallbackStatus, s.FallbackError)
+		return
+	}
+	tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	id, ok := s.access[tok]
+	if tok == "" {
+		refuse(401, "device_session_required")
+		return
+	}
+	if !ok {
+		refuse(401, "invalid_token")
+		return
+	}
+	if code := stateCode(s.Devices[id]); code != "" {
+		refuse(401, code)
+		return
+	}
+	var fb any
+	if s.Fallback != nil {
+		fb = s.Fallback
+	}
+	writeJSON(w, 200, map[string]any{"success": true, "message": "VPN over HTTPS settings",
+		"data": map[string]any{"offered": s.Fallback != nil, "tcp_fallback": fb}})
 }
 
 // SetState changes a device's state (revoke, suspend…).

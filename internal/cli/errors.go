@@ -51,6 +51,11 @@ var refusals = map[string]refusal{
 	"invalid_key_protector":         {ExitError, "The face refused the declared key protector."},
 	"invalid_request":               {ExitError, "The face refused the request as malformed."},
 	"unsupported_grant_type":        {ExitError, "The face does not support this grant type."},
+	// GET /api/cluster/vpn/device/fallback (docs/PROTOCOL.md, "VPN-over-HTTPS settings").
+	"device_session_required": {ExitSignIn, "The face did not receive this device's session; run `denvstack login`."},
+	"vpn_disabled":            {ExitUnavailable, "The VPN is not switched on for this face."},
+	"device_read_disabled":    {ExitUnavailable, "This face does not give the VPN-over-HTTPS settings to a device sign-in; give them with `denvstack vpn https configure --from-file` or the flags."},
+	"auth_unavailable":        {ExitUnavailable, "The face could not check this device's session just now; try again in a minute."},
 }
 
 // explain turns an error into an exit code and one sentence.
@@ -112,7 +117,9 @@ var wipeDevice = map[string]bool{
 
 // Sentences of `denvstack vpn https` (docs/VPN_OVER_HTTPS.md).
 const (
-	msgVPNNotConfigured = "VPN over HTTPS is not configured on this computer; run `denvstack vpn https configure` with the values your DenvStack VPN page shows (see `denvstack vpn https configure --help`)."
+	msgVPNNotConfigured = "VPN over HTTPS is not configured on this computer; run `denvstack login` and then `denvstack vpn https configure` to read the settings from your face, or give `configure` the values your DenvStack VPN page shows (see `denvstack vpn https configure --help`)."
+	msgVPNNotOffered    = "This face does not offer VPN over HTTPS."
+	msgVPNNoRoute       = "This face does not give the VPN-over-HTTPS settings to a device sign-in yet; give them with `denvstack vpn https configure --from-file` or the flags (your DenvStack VPN page shows the values)."
 	msgVPNForeign       = "A start helper from the DenvStack website (it runs wstunnel) is already installed under the same name; remove it first (the website's VPN page says how), then run this again."
 	msgVPNNoManager     = "this system has no per-user service manager (systemd --user), so the worker was started for this session only and will not start at logon"
 )

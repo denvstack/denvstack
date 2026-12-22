@@ -4,6 +4,51 @@ _Author: Matew Makhatadze._
 
 ## Unreleased
 
+## 0.3.2 (2026-12-22)
+
+Published on GitHub as v0.3.2 (2026-12-22). Same as 0.3.1 plus a test fixture change; 0.3.1 was
+tagged on GitLab only and never published, so this is the first public release with
+`denvstack vpn https configure` reading the settings from the face.
+
+- A test fixture address in `internal/cli/vpn_fetch_test.go` now uses the documentation range
+  (`192.0.2.20`), as the other tests do. No change to the client's behaviour.
+- What has and has not been tested: reading the settings from the face was tested against a fake
+  face in unit tests, and on a live face only its refusals were checked (no token, a fake token,
+  a platform token, the rate limit). **It has not been run with a real device session on a live
+  face.** The Windows background task has still not been run on a real Windows machine.
+- Needs a face with cluster-api 2.477.0 or later.
+
+## 0.3.1 (2026-12-19)
+
+Tagged on GitLab only; never published on GitHub. The first public release with these changes
+is 0.3.2.
+
+- **`denvstack vpn https configure` reads the settings from your face.** With no arguments, or
+  with the new `--from-face`, a signed-in device (`denvstack login`) asks its face for the
+  relay settings: `GET /api/cluster/vpn/device/fallback` with the device access token
+  ([docs/PROTOCOL.md](docs/PROTOCOL.md), "VPN-over-HTTPS settings"). The face answers the relay
+  host, port, path prefix, target, local port and MTU and nothing else, and checks the device
+  with its sign-in service on every read, so a revoked or suspended device is refused at once.
+  `--from-face` combines with the flags that change single values, and a stored proxy is kept.
+- **`denvstack vpn https start` does the same when nothing is stored yet** and this device is
+  signed in. `run` and the background service (`spawn`) never ask the face: they use the stored
+  file and need no session.
+- The flags and `--from-file` are unchanged and still need no sign-in. `configure` with no
+  arguments used to be a usage error ("nothing to configure"); it now reads from the face, and
+  says to sign in when there is no session.
+- `vpn-https.json` records the face the settings were read from (`source`; shown by
+  `configure --show`). It still holds no token and no key. Typing a value over a fetched one
+  drops the source.
+- One sentence for each new refusal: the face does not offer VPN over HTTPS, the face is older
+  than the route (HTTP 404; the session is kept), the route is switched off, the VPN is off, the
+  face could not check the session. Device-state refusals (revoked, suspended, session ended)
+  apply the same local wipe rules as on the sign-in routes.
+- Needs a face with cluster-api 2.477.0 or later.
+- Tests: a fake face route in `internal/testutil/fakeauth`; `internal/cli/vpn_fetch_test.go`
+  (the answer, overrides, every refusal, the wipe rules, `start`, `spawn` and `run` without a
+  read, no secret in the file or the output). **Not run against a real face with a real device
+  session**: a device approval needs a person's browser and passkey.
+
 ## 0.3.0 (2026-12-19)
 
 Published on GitHub as v0.3.0. `denvstack vpn https` is new in this release; its Windows

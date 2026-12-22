@@ -72,7 +72,7 @@ Download the archive for your system from
 SBOM per archive.
 
 ```bash
-V=0.3.0; OS=darwin; ARCH=arm64      # or linux / windows, amd64 / arm64
+V=0.3.2; OS=darwin; ARCH=arm64      # or linux / windows, amd64 / arm64
 B=https://github.com/denvstack/denvstack/releases/download/v$V
 curl -fLO $B/denvstack_${V}_${OS}_${ARCH}.tar.gz -fLO $B/checksums.txt
 grep "denvstack_${V}_${OS}_${ARCH}.tar.gz" checksums.txt | shasum -a 256 -c -
@@ -117,7 +117,7 @@ configuration already contains both, switched off until the repositories exist.
 ### Earlier versions
 
 0.2.0 and earlier were distributed privately and are not on GitHub Releases; 0.2.1 is the first
-public release. If the releases page does not list 0.3.0 yet, it has not been published; use
+public release. If the releases page does not list 0.3.2 yet, it has not been published; use
 the newest version listed there.
 
 ## Build
@@ -136,7 +136,7 @@ done; done
 
 # Version and commit stamped at build time
 go build -trimpath -ldflags "-s -w \
-  -X github.com/denvstack/denvstack/internal/cli.Version=0.3.0 \
+  -X github.com/denvstack/denvstack/internal/cli.Version=0.3.2 \
   -X github.com/denvstack/denvstack/internal/cli.Commit=$(git rev-parse --short HEAD)" \
   -o denvstack ./cmd/denvstack
 ```
@@ -174,7 +174,7 @@ denvstack [--face URL] [--debug] <command> [flags]
 | `whoami` | Refreshes the session and asks the face who this device is: user, organisation, device, key, when it was approved and with which second factor, when the access token and the session end. | `POST /api/auth/device/token` (refresh), `GET /api/auth/device/session` |
 | `logout` | Tells the face to end the device session and deletes the local session. The device key is kept unless `--forget-device`. | `POST /api/auth/device/logout` |
 | `device` | Shows this device from local state only: name, face, device id, recipient, key fingerprint, protector, session end. | none |
-| `vpn https …` | Carries WireGuard inside HTTPS; see [VPN over HTTPS](#vpn-over-https). | the relay only, and only while WireGuard sends |
+| `vpn https …` | Carries WireGuard inside HTTPS; see [VPN over HTTPS](#vpn-over-https). | the relay, and only while WireGuard sends; the face once, when `configure` (no arguments) or a first `start` reads the settings |
 | `version` | Prints the client version. | none |
 
 ### Exit codes
@@ -226,10 +226,12 @@ For networks that block WireGuard (UDP dropped, or the handshake let through and
 filtered), `denvstack vpn https` carries the WireGuard tunnel inside one HTTPS connection (TLS on
 TCP 443) to DenvStack's relay. It replaces the separate `wstunnel` program of the website's
 start helper. WireGuard itself is unchanged: same key, same address, still end-to-end encrypted.
-The relay needs **no password, token or key**, and this part of the client needs no sign-in.
+The relay needs **no password, token or key**, and the tunnel itself needs no sign-in.
 
 ```bash
-# once: the values your DenvStack VPN page shows (or --from-file with the face's JSON)
+# once. Signed in (denvstack login), from 0.3.1: read the settings from your face
+denvstack vpn https configure
+# or without a sign-in: the values your DenvStack VPN page shows (or --from-file with the face's JSON)
 denvstack vpn https configure --host <relay host> --path-prefix <prefix> --target <IP:port>
 
 denvstack vpn https start --install    # now, and at every logon; no administrator needed
@@ -246,9 +248,11 @@ Then use a WireGuard profile for the same device with these two lines changed:
   cleanly on stop.
 - It uses the HTTP proxy named in the environment (`HTTPS_PROXY`), or one stored with
   `configure --proxy`. TLS verification is always on; HTTPS only; redirects are refused.
-- The settings come from the face (`tcp_fallback` in `GET /api/cluster/vpn/me`). The client
-  cannot fetch them itself yet, because a device session is accepted only by the sign-in service
-  today; `configure` stores them once, so the worker starts at logon without a session.
+- The settings come from the face. From 0.3.1 a signed-in device reads them itself
+  (`configure` with no arguments, or `start` when nothing is stored): one request with the device
+  sign-in, answered with the relay's address and nothing else. Without a sign-in, `configure`
+  takes the values by hand. Either way they are stored once, so the worker starts at logon
+  without a session.
 - If UDP port 51820 is taken (for example by the `wstunnel` from the website's helper), the
   client says so in one sentence; it never replaces a helper it did not install.
 - The relay speaks the protocol of wstunnel 11.1.0; the client implements that subset of

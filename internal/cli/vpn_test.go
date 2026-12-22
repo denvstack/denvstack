@@ -33,6 +33,9 @@ type vpnHarness struct {
 	svc *fakeService
 	// proxy, when set, is what the worker is told the environment's proxy is.
 	proxy *url.URL
+	// tweak, when set, adjusts the environment of every run (for example to
+	// add a signed-in device: the HTTP client and the passphrase).
+	tweak func(*Env)
 
 	mu      sync.Mutex
 	all     bytes.Buffer // every byte any command printed
@@ -113,6 +116,14 @@ func newVPNHarness(t *testing.T) *vpnHarness {
 }
 
 func (h *vpnHarness) env(out, errb *bytes.Buffer) *Env {
+	e := h.baseEnv(out, errb)
+	if h.tweak != nil {
+		h.tweak(e)
+	}
+	return e
+}
+
+func (h *vpnHarness) baseEnv(out, errb *bytes.Buffer) *Env {
 	return &Env{
 		Stdin:  strings.NewReader(""),
 		Stdout: &lockedWriter{&h.mu, out, &h.all},
@@ -234,8 +245,9 @@ func TestVPNConfigureAndStatus(t *testing.T) {
 		!strings.Contains(h.stdout, "Worker:            not running") {
 		t.Fatalf("status before configure: %d\n%s", code, h.stdout)
 	}
-	if code := h.run("vpn", "https", "configure"); code != ExitUsage {
-		t.Fatalf("empty configure: exit %d", code)
+	// No arguments means "read them from the face": with no face set, that is a usage error.
+	if code := h.run("vpn", "https", "configure"); code != ExitUsage || !strings.Contains(h.stderr, "denvstack login --face") {
+		t.Fatalf("empty configure: exit %d: %s", code, h.stderr)
 	}
 	if code := h.run("vpn", "https", "configure", "--host", "connect.example.com"); code != ExitUsage || !strings.Contains(h.stderr, "path prefix") {
 		t.Fatalf("incomplete configure: exit %d: %s", code, h.stderr)

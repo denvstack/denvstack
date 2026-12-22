@@ -1,6 +1,6 @@
 # VPN over HTTPS
 
-_Author: Matew Makhatadze._ · client 0.3.0
+_Author: Matew Makhatadze._ · client 0.3.2
 
 `denvstack vpn https` carries a WireGuard tunnel inside an ordinary HTTPS connection (TLS on TCP
 port 443), for networks that block WireGuard: offices and hotels that drop UDP, or that let the
@@ -57,14 +57,44 @@ relay itself never enters the tunnel.
 ## Settings
 
 The worker needs six values: the relay host, port and path prefix, the address the relay
-forwards to (the target), the local port and the MTU. They come from your DenvStack face, in the
-`tcp_fallback` object of `GET /api/cluster/vpn/me` (present only where the platform offers this
-route). **None of them is a secret, and the relay needs no password, token or key.**
-
-**The client cannot fetch them by itself yet.** A device session (`denvstack login`) is accepted
-only by the face's sign-in service today; the VPN service does not accept it. Until it does,
-give the values once with `configure`. They are cached in the configuration directory
+forwards to (the target), the local port and the MTU. They come from your DenvStack face
+(present only where the platform offers this route). **None of them is a secret, and the relay
+needs no password, token or key.** They are cached in the configuration directory
 (`vpn-https.json`), so the worker starts at logon without a session and without the network.
+
+### From the face, with the device sign-in (0.3.1)
+
+```
+denvstack login --face https://<face>     # once; approve the device in the browser
+denvstack vpn https configure             # reads the settings from that face and stores them
+```
+
+With no arguments (or with `--from-face`) `configure` reads the settings from the face this
+device is signed in to: `GET /api/cluster/vpn/device/fallback` with the device access token
+([PROTOCOL.md](PROTOCOL.md), "VPN-over-HTTPS settings"). The face answers the six values and
+nothing else: no device list, no WireGuard endpoint, no key. The read is on the public side of
+the face, because the tunnel cannot exist before it.
+
+`denvstack vpn https start` does the same by itself when nothing is stored yet and this device
+is signed in. `run` and the background service never ask the face: they use the stored file, so
+they work without a session.
+
+`--from-face` can be combined with flags that change single values
+(`denvstack vpn https configure --from-face --local-port 51900`), and a proxy stored earlier is
+kept. `configure --show` names the face the settings were read from.
+
+| What you see | What it means |
+|---|---|
+| "This device is not signed in; run `denvstack login`." | No session on this computer. Sign in, or give the values by hand (below). |
+| "This face does not offer VPN over HTTPS." | The platform has not switched the relay on for this face. |
+| "This face does not give the VPN-over-HTTPS settings to a device sign-in yet…" | The face is older than this route (cluster-api before 2.477.0) or has it switched off. Give the values by hand. |
+| "The face could not check this device's session just now…" | The face's sign-in service did not answer. Try again in a minute. |
+| A device refusal (revoked, suspended, session ended) | The same sentences and the same local clean-up as `whoami` (PROTOCOL.md, "Local wipe rules"). |
+
+Requires a face with cluster-api 2.477.0 or later and device sign-in switched on. Each read
+spends one session refresh, as `whoami` does.
+
+### By hand
 
 From the values the website shows (Profile › VPN › "Can't connect?" › "Connect over HTTPS"). The
 `wstunnel` command there has this shape, and maps onto the flags like this:
@@ -93,8 +123,10 @@ address other than `127.0.0.1` is refused.
 ## Commands
 
 ```
-denvstack vpn https configure [--from-file FILE] [--host NAME] [--port N] [--path-prefix P]
-                              [--target IP:PORT] [--local-port N] [--mtu N] [--proxy URL] [--show]
+denvstack vpn https configure                                  (signed in: read them from the face)
+denvstack vpn https configure [--from-face | --from-file FILE] [--host NAME] [--port N]
+                              [--path-prefix P] [--target IP:PORT] [--local-port N] [--mtu N]
+                              [--proxy URL] [--show]
 denvstack vpn https run       [--listen 127.0.0.1:51820]
 denvstack vpn https start     [--install] [--listen ADDR]
 denvstack vpn https stop      [--uninstall]
@@ -103,9 +135,9 @@ denvstack vpn https status    [--json]
 
 | Command | What it does |
 |---|---|
-| `configure` | Stores the settings. No network. |
+| `configure` | Stores the settings. With no arguments or `--from-face` it reads them from the signed-in face (one request, with the device sign-in); with flags or `--from-file`, no network. |
 | `run` | The worker in the foreground, until Ctrl-C. Messages on standard error. |
-| `start` | Starts the worker in the background for this session. With `--install` it also installs the per-user background service, so the worker starts at every logon. No administrator rights are needed. |
+| `start` | Starts the worker in the background for this session; when nothing is stored and this device is signed in, it reads the settings from the face first. With `--install` it also installs the per-user background service, so the worker starts at every logon. No administrator rights are needed. |
 | `stop` | Stops the worker (it closes the relay connection first). With `--uninstall` it also removes the background service. |
 | `status` | Whether the worker runs and the service is installed, the relay, since when it is connected, the last error, connections and reconnects, datagrams and bytes each way, the time of the last datagram, and the two lines the WireGuard profile needs. `--json` prints the same as JSON. |
 
@@ -153,7 +185,7 @@ In the configuration directory (see the README; `DENVSTACK_CONFIG_DIR` overrides
 
 | File | Holds |
 |---|---|
-| `vpn-https.json` | the settings from `configure`. No secret. |
+| `vpn-https.json` | the settings from `configure`, and the face they were read from (`source`) when it fetched them. No secret, no token. |
 | `vpn-https.state.json` | the running worker's state for `status`: process id, times, counters, last error. No secret. |
 | `vpn-https.log` | the background worker's messages (connection changes only; emptied when it passes 1 MiB). Under systemd they go to the journal: `journalctl --user -u denvstack-vpn-https`. |
 | `vpn-https.stop` | exists for a moment while `stop` asks the worker to end |
@@ -163,7 +195,7 @@ In the configuration directory (see the README; `DENVSTACK_CONFIG_DIR` overrides
 | What you see | What it means |
 |---|---|
 | "UDP 127.0.0.1:51820 is already in use" | Another helper holds the port: the website's `wstunnel` helper, a second `denvstack vpn https`, or a WireGuard interface listening there. Stop it, or use `--listen 127.0.0.1:51830` and the same `Endpoint`. |
-| "VPN over HTTPS is not configured" | Run `configure` (see "Settings"). |
+| "VPN over HTTPS is not configured" | Run `denvstack login` and `configure`, or give `configure` the values (see "Settings"). |
 | `status` shows "idle" and zero datagrams | WireGuard is not sending to the local port: activate the tunnel, and check `Endpoint = 127.0.0.1:51820` in the profile you activated. |
 | Last error "the relay refused the connection (HTTP 400)" | The path prefix or the target does not match the relay. Take the values from the VPN page again. |
 | Last error "HTTP 429" | Too many connection attempts from your address (shared office address, or another helper retrying). The client waits and tries again by itself. |
@@ -251,4 +283,5 @@ upgrade that fails it would cut off every installed client.
 | DenvStack's relay, end to end | a disposable device, a real WireGuard handshake and ten pings through the client on the development face, then the device revoked (2026-12-19) |
 | macOS LaunchAgent | installed, used for a real handshake, stopped, started, crash-restarted and removed on macOS (arm64) |
 | Linux systemd user unit, and the fallback without systemd | installed, stopped, started, crash-restarted and removed in a Debian 13 container (arm64) |
+| `configure` and `start` reading the settings from the face (0.3.1) | unit tests with a fake face (the answer, every refusal, the local wipe rules, no secret in the file or the output); on a live face only the refusals were checked (no token, a fake token, a platform token, the rate limit). **Not run with a real device session on a live face**: a device approval needs a person's browser and passkey |
 | Windows Scheduled Task, detached worker, stop file | **not run on Windows**: the task definition, the command lines and the stop file are covered by unit tests; the six targets cross-compile |

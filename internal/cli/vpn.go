@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/denvstack/denvstack/internal/authapi"
 	"github.com/denvstack/denvstack/internal/config"
 	"github.com/denvstack/denvstack/internal/vpnhttps"
 )
@@ -22,8 +24,10 @@ import (
 const vpnUsage = `denvstack vpn https: carry WireGuard inside HTTPS (TCP 443) for networks that block it
 
 Usage:
-  denvstack vpn https configure [--from-file FILE] [--host NAME] [--port N] [--path-prefix P]
-                                [--target IP:PORT] [--local-port N] [--mtu N] [--proxy URL] [--show]
+  denvstack vpn https configure                                 (signed in: read the settings from your face)
+  denvstack vpn https configure [--from-face | --from-file FILE] [--host NAME] [--port N]
+                                [--path-prefix P] [--target IP:PORT] [--local-port N] [--mtu N]
+                                [--proxy URL] [--show]
   denvstack vpn https run       [--listen 127.0.0.1:51820]      (foreground worker)
   denvstack vpn https start     [--install] [--listen ADDR]     (background; --install: at every logon)
   denvstack vpn https stop      [--uninstall]
@@ -50,7 +54,7 @@ func (a *app) vpn(ctx context.Context, args []string) error {
 	sub, rest := args[0], args[1:]
 	switch sub {
 	case "configure":
-		return a.vpnConfigure(rest)
+		return a.vpnConfigure(ctx, rest)
 	case "run":
 		return a.vpnRun(ctx, rest)
 	case "start":
@@ -96,8 +100,52 @@ func vpnListen(flagValue string, p *vpnhttps.Params) (netip.AddrPort, error) {
 	return ap, nil
 }
 
-func (a *app) vpnConfigure(args []string) error {
+// vpnFetchParams reads the relay settings from the face this device is signed
+// in to (GET /api/cluster/vpn/device/fallback with the device access token).
+// It is the only part of `vpn https` that needs a session.
+func (a *app) vpnFetchParams(ctx context.Context) (*vpnhttps.Params, error) {
+	_, cfg, err := a.loadConfig()
+	if err != nil {
+		return nil, err
+	}
+	face, err := a.resolveFace(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Face != "" && face != cfg.Face {
+		return nil, fail(ExitSignIn, "This device is signed in to %s, not %s; run `denvstack login --face %s`.", cfg.Face, face, face)
+	}
+	c, err := a.client(face)
+	if err != nil {
+		return nil, err
+	}
+	tr, err := a.refresh(ctx, c, cfg)
+	if err != nil {
+		return nil, err
+	}
+	fb, err := c.VPNFallback(ctx, tr.AccessToken)
+	if err != nil {
+		if e, ok := authapi.AsError(err); ok && (e.Status == http.StatusNotFound || e.Status == http.StatusMethodNotAllowed) {
+			return nil, fail(ExitUnavailable, "%s", msgVPNNoRoute)
+		}
+		a.applyRefusal(cfg, err)
+		return nil, err
+	}
+	if !fb.Offered || len(fb.TCPFallback) == 0 || string(fb.TCPFallback) == "null" {
+		return nil, fail(ExitUnavailable, "%s", msgVPNNotOffered)
+	}
+	p, err := vpnhttps.ParseFallback(fb.TCPFallback)
+	if err != nil {
+		return nil, fail(ExitError, "the settings %s gave cannot be used: %v", face, err)
+	}
+	p.Source = face
+	a.printf("Read the VPN-over-HTTPS settings from %s.\n", face)
+	return p, nil
+}
+
+func (a *app) vpnConfigure(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("vpn https configure", flag.ContinueOnError)
+	fromFace := fs.Bool("from-face", false, "read the settings from the face this device is signed in to (the default when nothing else is given)")
 	fromFile := fs.String("from-file", "", "read the settings from a JSON file holding the face's `tcp_fallback` object (\"-\" reads standard input)")
 	host := fs.String("host", "", "relay host name, for example connect.example.com")
 	port := fs.Int("port", 0, "relay TLS port (default 443)")
@@ -131,6 +179,9 @@ func (a *app) vpnConfigure(args []string) error {
 	if err != nil {
 		p = &vpnhttps.Params{} // nothing stored yet, or unreadable: start again
 	}
+	if *fromFile != "" && *fromFace {
+		return fail(ExitUsage, "give --from-face or --from-file, not both")
+	}
 	if *fromFile != "" {
 		var data []byte
 		if *fromFile == "-" {
@@ -147,8 +198,15 @@ func (a *app) vpnConfigure(args []string) error {
 		}
 		fp.Proxy = p.Proxy
 		p = fp
-	} else if len(set) == 0 {
-		return fail(ExitUsage, "nothing to configure; give --from-file, or --host, --path-prefix and --target (see `denvstack vpn https configure --help`)")
+	} else if *fromFace || len(set) == 0 {
+		fp, err := a.vpnFetchParams(ctx)
+		if err != nil {
+			return err
+		}
+		fp.Proxy = p.Proxy
+		p = fp
+	} else {
+		p.Source = "" // typed over: no longer what a face gave
 	}
 	if set["host"] {
 		p.Host = *host
@@ -189,6 +247,9 @@ func (a *app) vpnConfigure(args []string) error {
 func (a *app) printVPNParams(p *vpnhttps.Params) {
 	a.printf("Relay:             %s\n", p.RelayURL())
 	a.printf("Forwards to:       %s\n", p.Target)
+	if p.Source != "" {
+		a.printf("Read from:         %s\n", p.Source)
+	}
 	a.printf("Local port:        127.0.0.1:%d (UDP)\n", p.LocalPort)
 	if p.Proxy != "" {
 		a.printf("Proxy:             %s\n", p.Proxy)
@@ -310,6 +371,14 @@ func (a *app) vpnStart(ctx context.Context, args []string, spawnOnly bool) error
 	if *cfgDir != "" {
 		a.dir = *cfgDir
 	}
+	if !spawnOnly {
+		// Not configured yet, but signed in: read the settings from the face
+		// first. The logon task (`spawn`) and `run` never do this: they must
+		// work without a session.
+		if err := a.vpnConfigureIfSignedIn(ctx); err != nil {
+			return err
+		}
+	}
 	dir, p, err := a.vpnParams()
 	if err != nil {
 		return err
@@ -405,6 +474,33 @@ func (a *app) vpnStart(ctx context.Context, args []string, spawnOnly bool) error
 			return err
 		}
 	}
+}
+
+// vpnConfigureIfSignedIn stores the face's settings when none are stored and
+// this device has a session. With no session it does nothing, so the caller
+// answers "not configured" as before.
+func (a *app) vpnConfigureIfSignedIn(ctx context.Context) error {
+	dir, err := a.configDir()
+	if err != nil {
+		return err
+	}
+	if _, err := vpnhttps.LoadParams(dir); !errors.Is(err, vpnhttps.ErrNotConfigured) {
+		return nil // configured, or damaged: vpnParams says which
+	}
+	cfg, err := config.Load(dir)
+	if err != nil || !cfg.HasDevice() || !hasSession(dir) {
+		return nil
+	}
+	p, err := a.vpnFetchParams(ctx)
+	if err != nil {
+		return err
+	}
+	p.SavedAt = a.env.Now().UTC().Format(time.RFC3339)
+	if err := vpnhttps.SaveParams(dir, p); err != nil {
+		return err
+	}
+	a.printf("Saved them in %s.\n", filepath.Join(dir, vpnhttps.FileParams))
+	return nil
 }
 
 func (a *app) vpnSpawn(spec vpnhttps.Spec) (int, error) {

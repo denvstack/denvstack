@@ -26,7 +26,7 @@ import (
 
 // Build information, set with -ldflags "-X …/internal/cli.Version=…".
 var (
-	Version = "0.3.0"
+	Version = "0.3.2"
 	Commit  = ""
 )
 

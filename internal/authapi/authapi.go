@@ -460,3 +460,27 @@ func (c *Client) ClientPolicy(ctx context.Context) (*ClientPolicy, error) {
 	}
 	return &env.Data, nil
 }
+
+// --- GET /api/cluster/vpn/device/fallback ---
+
+// VPNFallback is the data of GET /api/cluster/vpn/device/fallback: the
+// face's VPN-over-HTTPS relay settings (docs/PROTOCOL.md, "VPN-over-HTTPS
+// settings"). TCPFallback is the face's `tcp_fallback` object, or null when
+// the face does not offer the route.
+type VPNFallback struct {
+	Offered     bool            `json:"offered"`
+	TCPFallback json.RawMessage `json:"tcp_fallback"`
+}
+
+// VPNFallback reads the relay settings with the device access token. It is
+// the one route outside /api/auth/device/ that accepts that token; the face
+// checks it with the sign-in service on every call.
+func (c *Client) VPNFallback(ctx context.Context, accessToken string) (*VPNFallback, error) {
+	var env struct {
+		Data VPNFallback `json:"data"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/api/cluster/vpn/device/fallback", nil, "", accessToken, &env); err != nil {
+		return nil, err
+	}
+	return &env.Data, nil
+}

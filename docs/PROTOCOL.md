@@ -1,9 +1,11 @@
 # The device sign-in protocol
 
-_Author: Matew Makhatadze._ · client 0.3.0
+_Author: Matew Makhatadze._ · client 0.3.2
 
 What the `denvstack` client expects from a DenvStack face. The server half is the face's
-authentication service (auth-api 1.25.0 or later), which answers under `/api/auth/device/`. This
+authentication service (auth-api 1.25.0 or later), which answers under `/api/auth/device/`. One
+further route, on the face's cluster service, gives the VPN-over-HTTPS settings to a signed-in
+device ("VPN-over-HTTPS settings"). This
 page describes only what the client depends on; it is written from the client's side and is the
 reference the code comments point to.
 
@@ -113,6 +115,35 @@ Before `login` the client calls `GET /device/client-policy`. It stops when the f
 a server without the route, is not fatal: `client_version` is always sent on `/device/code`, which
 enforces the minimum too. `whoami` and `logout` do not ask, so an old client can still sign a
 device out.
+
+## VPN-over-HTTPS settings
+
+Since client 0.3.1. The one route outside `/api/auth/device/` that takes the device access token.
+It is answered by the face's cluster service (cluster-api 2.477.0 or later), which does not verify
+the token itself: it asks the sign-in service on every read, so a revoked or suspended device is
+refused at once.
+
+| Route | Request | Answer |
+|---|---|---|
+| `GET /api/cluster/vpn/device/fallback` | `Authorization: Bearer <access token>` | `data.offered` (boolean) and `data.tcp_fallback`: `transport` (`wss`), `host`, `port`, `path_prefix`, `target` (`<IP>:<port>`), `local_address` (`127.0.0.1`), `local_port`, `mtu`; `null` when the face does not offer the relay |
+
+- It is on the public side of the face: the client needs it before its tunnel exists. The answer
+  holds the relay's address only. No device list, no WireGuard endpoint, no key.
+- The client refuses a `transport` it does not know and a `local_address` other than `127.0.0.1`,
+  and checks every value as it does for values typed by hand.
+- Refusals use the cluster service's envelope: the code is the top-level `error`.
+
+| Status | `error` | Client |
+|---|---|---|
+| 401 | a device-state code (`device_revoked`, `device_suspended`, `device_session_expired`, …) or `invalid_token` | the same sentence and the same local wipe rule as on the sign-in routes |
+| 401 | `device_session_required` | no token was sent or it was not a token: sign in |
+| 429 | `rate_limited` | wait a minute (30 reads a minute from one address) |
+| 503 | `auth_unavailable` | the face could not ask its sign-in service; nothing is stored, try again |
+| 503 | `device_auth_disabled`, `vpn_disabled`, `device_read_disabled` | not available on this face; give the values by hand |
+| 404 | none | a face older than the route; give the values by hand. The session is kept |
+
+The access token is used for this one request and is never stored; the settings file holds the
+values and the face's address, nothing else.
 
 ## Transport rules
 

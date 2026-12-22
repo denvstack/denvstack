@@ -34,8 +34,9 @@ const (
 )
 
 // Params are the relay settings. They come from the face's `tcp_fallback`
-// object (GET /api/cluster/vpn/me) and are cached in FileParams so the worker
-// can start at logon without a session. None of them is a secret.
+// object (GET /api/cluster/vpn/device/fallback with the device sign-in, or
+// GET /api/cluster/vpn/me in the browser) and are cached in FileParams so
+// the worker can start at logon without a session. None of them is a secret.
 type Params struct {
 	Host       string `json:"host"`
 	Port       int    `json:"port"`
@@ -45,7 +46,10 @@ type Params struct {
 	MTU        int    `json:"mtu"`
 	// Proxy is an optional HTTP proxy address without credentials. Empty
 	// means the proxy variables of the environment.
-	Proxy   string `json:"proxy,omitempty"`
+	Proxy string `json:"proxy,omitempty"`
+	// Source is the face the settings were read from, when `configure`
+	// fetched them; empty when they were typed or came from a file.
+	Source  string `json:"source,omitempty"`
 	SavedAt string `json:"saved_at,omitempty"`
 }
 
