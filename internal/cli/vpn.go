@@ -21,6 +21,21 @@ import (
 	"github.com/denvstack/denvstack/internal/vpnhttps"
 )
 
+const vpnDeviceUsage = `denvstack vpn: the DenvStack VPN for this computer
+
+Usage:
+  denvstack vpn setup  [--variant standard|restricted|https] [--no-import] [--name NAME]
+  denvstack vpn status [--json]
+  denvstack vpn clean
+  denvstack vpn https ...        (see "denvstack vpn https --help")
+
+` + "`denvstack login`" + ` makes a WireGuard key on this computer and registers its public half when
+you approve the computer with a passkey. ` + "`setup`" + ` asks the face for the VPN settings and writes
+a configuration for the official WireGuard client (the private key never leaves this computer);
+it imports it where that needs no administrator and otherwise says what to do. ` + "`status`" + ` checks
+the tunnel. ` + "`clean`" + ` deletes the written configuration file. See docs/DEVELOPER_DEVICE.md.
+`
+
 const vpnUsage = `denvstack vpn https: carry WireGuard inside HTTPS (TCP 443) for networks that block it
 
 Usage:
@@ -40,11 +55,19 @@ encrypts and authenticates everything. See docs/VPN_OVER_HTTPS.md.
 
 func (a *app) vpn(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprint(a.env.Stdout, vpnUsage)
+		fmt.Fprint(a.env.Stdout, vpnDeviceUsage)
 		return nil
 	}
+	switch args[0] {
+	case "setup":
+		return a.vpnSetup(ctx, args[1:])
+	case "status":
+		return a.vpnDeviceStatus(ctx, args[1:])
+	case "clean":
+		return a.vpnClean(ctx, args[1:])
+	}
 	if args[0] != "https" {
-		return fail(ExitUsage, "unknown vpn command %q; the only one is `denvstack vpn https`", args[0])
+		return fail(ExitUsage, "unknown vpn command %q; see `denvstack vpn --help`", args[0])
 	}
 	args = args[1:]
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {

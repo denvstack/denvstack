@@ -1,6 +1,6 @@
 # VPN over HTTPS
 
-_Author: Matew Makhatadze._ · client 0.3.2
+_Author: Matew Makhatadze._ · client 0.4.0
 
 `denvstack vpn https` carries a WireGuard tunnel inside an ordinary HTTPS connection (TLS on TCP
 port 443), for networks that block WireGuard: offices and hotels that drop UDP, or that let the
@@ -93,6 +93,14 @@ kept. `configure --show` names the face the settings were read from.
 
 Requires a face with cluster-api 2.477.0 or later and device sign-in switched on. Each read
 spends one session refresh, as `whoami` does.
+
+### With the developer device (0.4.0)
+
+`denvstack vpn setup --variant https` does both halves at once on a face that offers the
+developer device: it stores the relay settings from the enrolment answer's `tcp_fallback` in the
+same settings file, and writes a WireGuard configuration with `Endpoint = 127.0.0.1:<local port>`
+and the relay's MTU. Then `denvstack vpn https start --install`. See
+[DEVELOPER_DEVICE.md](DEVELOPER_DEVICE.md). Not run against a live face.
 
 ### By hand
 

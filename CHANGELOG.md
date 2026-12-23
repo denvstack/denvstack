@@ -2,7 +2,136 @@
 
 _Author: Matew Makhatadze._
 
-## Unreleased
+## 0.5.0 (2026-12-23)
+
+The first public release after 0.3.2; it also carries everything listed under 0.4.0, which was
+not published on its own. Built on 2026-12-22, published on 2026-12-23.
+
+**What works today, and where.**
+
+- `login` with a VPN key and a Git SSH key, `vpn setup`, `vpn status`, `vpn clean`, `ssh setup`,
+  `ssh status` and `ssh add` work only on a face that has the developer device switched on.
+  Today that is one face, `https://dev.denvstack.com` (on since 2026-12-22; run there with this
+  client on 2026-12-23). Every other face answers as before: `login` registers the secrets key
+  only and says so.
+- **Git over SSH is not open yet.** `ssh setup` registers the key on your Git account and writes
+  the host entry, but the SSH endpoint of the Git service is not available on any face, so a
+  connection fails until it is.
+- **`denvstack secrets` is refused everywhere for now.** The server side (cluster-api 2.486.0 for
+  local secrets, 2.487.0 for the two optional fields) is switched off or not configured on every
+  face, so `denvstack secrets` answers "Local secrets are not switched on for this face". It has
+  not been run against a live face.
+
+Also in this release:
+
+- **README:** the checksum line of the install steps matched the archive's `.sbom.json` entry as
+  well and printed a false `FAILED` for it; it now matches the archive only.
+
+- **`denvstack secrets list [--json]`.** The environments and apps of the organisation that this
+  computer may read, and one sentence of reason for each it may not
+  (`GET /api/cluster/local-secrets/environments`).
+- **`denvstack secrets keys --env ENV --service APP [--json]`.** The names of an app's secrets,
+  never a value.
+- **`denvstack secrets run --env ENV --service APP [--only KEY,KEY] [--clash secret|keep|fail]
+  [--fresh] -- COMMAND [ARGS...]`.** Fetches the app's bundle
+  (`POST /api/cluster/environments/{id}/secrets/local-bundle`), or reuses the stored one until
+  its `not_after`; checks it as the contract says (format, key fingerprint, device, environment,
+  app, expiry, exactly one X25519 recipient; then the document inside against the labels
+  outside); opens it in memory with the device key; starts exactly one command with the values
+  as environment variables. Standard input, output and error, the exit code and signals pass
+  through. No value is written to disk or printed; the client overwrites its copies once the
+  command has started. With a valid stored bundle it makes no call and needs no VPN.
+- **Name clashes.** When a secret has the name of a variable already set on the computer, the
+  delivered value is used and a line names the keys; `--clash keep` keeps the computer's value,
+  `--clash fail` stops before the command starts. Names that cannot be variables, values with a
+  NUL byte and names starting with `LD_` or `DYLD_` are not given to the command, with a line
+  saying so.
+- **`denvstack secrets wipe`**, and the automatic deletions of the contract: `logout`, a sign-in
+  to another face, and the device-state, role, second-factor, passkey and device-key refusals
+  delete the face's stored bundles, whichever command received them.
+- **The VPN comes first.** Before any local-secrets call the client checks that a network
+  interface holds this computer's VPN address and otherwise says "Connect the DenvStack VPN on
+  this computer and try again", with what to switch on (exit code 9, new). Every refusal code of
+  the contract has one sentence with the next step; a test reads the codes from
+  `docs/PROTOCOL.md` and fails when one has none.
+- **Sealed cache.** `os.UserCacheDir()/denvstack/secrets/<face>/`, directory 0700, files 0600,
+  one file per face, environment, app and key set; `DENVSTACK_CACHE_DIR` overrides it.
+  `denvstack device` shows the place and the number of bundles.
+- **No export command and no git hook.** Nothing writes secrets to a `.env` file; `secrets
+  export` answers that it does not exist. The commit guard of the design is not built.
+- **`vpn.probe` (optional field).** When the face names an address that answers only through the
+  tunnel, `vpn status` connects to it to tell "data passes" from "the tunnel is on and no data
+  passes", and then suggests `denvstack vpn setup --variant restricted`, and if that does not
+  help, `--variant https`. The field is used only as an IPv4 address inside the tunnel's ranges
+  with a TCP port; anything else is ignored. Absent: as 0.4.0 (the resolver, or no test).
+- **`git_ssh.host_keys` (optional field).** When the face names the Git server's host keys,
+  `ssh setup` writes them to `~/.ssh/denvstack_<face>_known_hosts` and adds
+  `UserKnownHostsFile` (your own files first, then this one) and `StrictHostKeyChecking yes` to
+  the managed block, so ssh no longer asks about the host key and refuses another one. Every
+  line must be exactly `<type> <base64>` of a plain host key type; anything else stops the
+  command with nothing written. The file goes when the block goes. Absent: the block of 0.4.0.
+- New exit codes: 9 (VPN), 126 and 127 (`secrets run`: the command could not be started, was not
+  found). `golang.org/x/sys` is now a direct dependency (no new module).
+- Guide: [docs/LOCAL_SECRETS.md](docs/LOCAL_SECRETS.md).
+
+## 0.4.0 (2026-12-22)
+
+**Not published on its own; public as part of 0.5.0.** When 0.4.0 was built, the server side
+(auth-api 1.52.0, cluster-api 2.484.0) was switched off on every face; see 0.5.0 for where it is
+on now.
+
+- **One sign-in, three keys.** `denvstack login` makes a WireGuard key pair and an ed25519 SSH
+  key pair on the computer, beside the secrets key, and sends only the public halves
+  (`wg_public_key`, `ssh_public_key` on `POST /api/auth/device/code`). The private halves are
+  stored only when the face answers that it registered them; the terminal then shows all three
+  fingerprints and says that the approval needs a passkey. `--secrets-only` offers neither key.
+- **`denvstack vpn setup`, `vpn status`, `vpn clean`.** `setup` calls
+  `POST /api/cluster/developer-devices/enrol` and writes a configuration for the official
+  WireGuard client (mode 0600) from the answer and the local private key. On Linux with
+  NetworkManager it imports the tunnel and deletes the file; on macOS, Windows and other Linux
+  systems it prints the exact steps. `--variant restricted` uses the face's second UDP port;
+  `--variant https` stores the relay settings for `denvstack vpn https` from the same answer and
+  sets `Endpoint = 127.0.0.1:<port>` and the relay's MTU. `status` checks whether a local
+  interface holds the device's VPN address and, when the face names a resolver inside the VPN,
+  whether data passes; it deletes the written file once the tunnel is on. `--json` on `status`.
+- **`denvstack ssh setup`, `ssh status`, `ssh add`.** The SSH key is
+  `~/.ssh/denvstack_<face>_ed25519`, in OpenSSH's encrypted format with a random passphrase that
+  is sealed to the device key and never shown. `setup` asks the face to put the key on the
+  person's Git account and writes one managed block in `~/.ssh/config` (host, port and user from
+  the answer), never touching a line outside its markers, then loads the key with `ssh-add`
+  (`--apple-use-keychain` on macOS). `setup --security-key` makes an
+  `sk-ssh-ed25519@openssh.com` key with the system's `ssh-keygen` instead, only on that explicit
+  choice. `status` shows state, fingerprint and expiry. `--json` on `status`.
+- **One sentence per state and refusal**, with the same local wipe rules as the sign-in routes.
+  When the device key is deleted (`device_revoked`, `device_expired`, `logout --forget-device`),
+  the WireGuard and SSH private keys, the written VPN configuration and the SSH host entry are
+  deleted with it. A WireGuard key the face will not accept again is deleted so that the next
+  `login` makes a new one ([docs/PROTOCOL.md](docs/PROTOCOL.md), "What the client does").
+- **Values from the face are checked before they are written.** A WireGuard parameter or a Git
+  host, port or user of the wrong shape stops the command; the face cannot add a line to the
+  WireGuard configuration or to `~/.ssh/config`.
+- **Dependencies:** none added. `golang.org/x/crypto` (already required through age) is now used
+  directly for the OpenSSH key format.
+- **CI:** on GitHub the macOS test job is now separate and non-blocking
+  (`test (macOS, non-blocking)`), because it never started on v0.2.1 and v0.3.2 and turned the
+  run red. Linux and Windows tests and the six cross-builds still decide the run.
+- **Documentation:** [docs/DEVELOPER_DEVICE.md](docs/DEVELOPER_DEVICE.md) (per system: macOS,
+  Linux, Windows); [docs/PROTOCOL.md](docs/PROTOCOL.md) "Unified device" gains "What the client
+  does" and "Gaps in the contract", and its example now uses a documentation address range.
+- **What has and has not been tested.** Nothing was run against a live face. Tested against a
+  fake face in unit tests: every state and refusal, the wipe rules, the SSH configuration block,
+  file modes, `--secrets-only`, the older-face path, and that no private key reaches any output.
+  Run with real programs on macOS only, in a throw-away home directory: the built binary against
+  the fake face, OpenSSH reading the host entry and the generated key, `wg pubkey` on the written
+  key, and `ssh-add` into a private agent through the passphrase helper. **Not run:** an import
+  into the WireGuard app on macOS or Windows, a tunnel that connects, the NetworkManager import,
+  `ssh-add --apple-use-keychain` with the login keychain, anything on a real Windows machine, a
+  FIDO2 security key, and git over SSH (the face's SSH listener on port 2222 is not in service).
+- **Documentation only: the local secrets contract.** [docs/PROTOCOL.md](docs/PROTOCOL.md) gains
+  "Local secrets": the three routes by which a signed-in device lists environments and apps,
+  reads key names and receives one app's secrets as a bundle sealed to its own key; the bundle
+  format and how it is opened; lifetimes; the cache and wipe rules; every refusal with what the
+  client does (cluster-api 2.486.0, off on every face). The client does not call any of it yet (0.4.0 included).
 
 ## 0.3.2 (2026-12-22)
 

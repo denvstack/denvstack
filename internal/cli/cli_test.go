@@ -27,28 +27,71 @@ type harness struct {
 	all    bytes.Buffer // every byte written to stdout and stderr, all runs
 	stdout string
 	stderr string
+
+	// The unified device: a throw-away home directory (for ~/.ssh), the
+	// operating system the per-system steps are chosen for, and doubles for
+	// every external program, the interface list and the reachability probe.
+	home     string
+	goos     string
+	env      map[string]string
+	cmds     []Command
+	missing  map[string]bool                 // programs LookPath does not find
+	execHook func(c Command) ([]byte, error) // nil: every program succeeds
+	ifaces   []IfaceAddr
+	probeErr error
+	probed   []string
+
+	// Local secrets: the clock (nil: the real one), the environment the
+	// command of `secrets run` starts from, and its standard input.
+	now     func() time.Time
+	environ []string
+	stdin   string
 }
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	srv := fakeauth.New()
 	t.Cleanup(srv.Close)
-	return &harness{t: t, srv: srv, dir: t.TempDir(), pass: testPass}
+	return &harness{t: t, srv: srv, dir: t.TempDir(), pass: testPass, home: t.TempDir(),
+		env: map[string]string{"SSH_AUTH_SOCK": "/nonexistent/agent.sock"}, missing: map[string]bool{}}
 }
 
 func (h *harness) run(args ...string) int {
 	h.t.Helper()
 	var out, errb bytes.Buffer
 	env := &Env{
-		Stdin:  strings.NewReader(""),
-		Stdout: &out,
-		Stderr: &errb,
+		Stdin:   strings.NewReader(h.stdin),
+		Now:     h.now,
+		Environ: func() []string { return h.environ },
+		Stdout:  &out,
+		Stderr:  &errb,
 		Getenv: func(k string) string {
 			if k == config.EnvConfigDir {
 				return h.dir
 			}
-			return ""
+			return h.env[k]
 		},
+		HomeDir: func() (string, error) { return h.home, nil },
+		GOOS:    h.goos,
+		Exec: func(_ context.Context, c Command) ([]byte, error) {
+			h.cmds = append(h.cmds, c)
+			if h.execHook != nil {
+				return h.execHook(c)
+			}
+			return nil, nil
+		},
+		LookPath: func(name string) (string, error) {
+			if h.missing[name] {
+				return "", os.ErrNotExist
+			}
+			return "/usr/bin/" + name, nil
+		},
+		InterfaceAddrs: func() ([]IfaceAddr, error) { return h.ifaces, nil },
+		Probe: func(_ context.Context, addr string) error {
+			h.probed = append(h.probed, addr)
+			return h.probeErr
+		},
+		Executable:        func() (string, error) { return "/opt/denvstack/denvstack", nil },
 		HTTPClient:        h.srv.Client(),
 		OpenBrowser:       func(u string) error { h.opened = append(h.opened, u); return nil },
 		Sleep:             func(_ context.Context, d time.Duration) error { h.sleeps = append(h.sleeps, d); return nil },
@@ -82,8 +125,6 @@ func (h *harness) mustLogin() {
 		h.t.Fatalf("login exit %d: %s", code, h.stderr)
 	}
 }
-
-func exists(p string) bool { _, err := os.Stat(p); return err == nil }
 
 func TestLoginPendingSlowDownApproved(t *testing.T) {
 	h := newHarness(t)

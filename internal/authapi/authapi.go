@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -133,6 +134,20 @@ type Error struct {
 	MinimumClientVersion string
 	// Message is the server's message (never a token).
 	Message string
+	// RemovedReason is data.removed_reason, sent with approval_required
+	// (docs/PROTOCOL.md, "Unified device").
+	RemovedReason string
+	// RetryAfter is the Retry-After header in seconds, 0 when absent.
+	RetryAfter int
+	// NoEnvelope: the answer was not a JSON refusal of the face's services
+	// (a 404 from a face older than the route, for example).
+	NoEnvelope bool
+	// Keys, Scope and Reason are data.keys (key_missing), data.scope
+	// (rate_limited) and data.reason (device_recipient_refused) of the local
+	// secrets routes (docs/PROTOCOL.md, "Local secrets").
+	Keys   []string
+	Scope  string
+	Reason string
 }
 
 // TransportError means no answer from auth-api arrived: the connection could
@@ -207,6 +222,18 @@ func refusal(status int, env *envelope) *Error {
 	if e.OAuthError == "" {
 		e.OAuthError = env.Error
 	}
+	if len(env.Data) > 0 {
+		var d struct {
+			RemovedReason string   `json:"removed_reason"`
+			Keys          []string `json:"keys"`
+			Scope         string   `json:"scope"`
+			Reason        string   `json:"reason"`
+		}
+		if json.Unmarshal(env.Data, &d) == nil {
+			e.RemovedReason, e.Keys, e.Scope, e.Reason = d.RemovedReason, d.Keys, d.Scope, d.Reason
+		}
+	}
+	e.NoEnvelope = env.Success == nil && env.Error == "" && len(env.Errors) == 0
 	switch {
 	case env.Error != "" && DeviceStateCodes[env.Error]:
 		e.Code = env.Error
@@ -230,8 +257,17 @@ func notSent(err error) bool {
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body io.Reader, contentType, bearer string, out any) error {
+	return c.doWith(c.http, ctx, method, path, body, contentType, bearer, out)
+}
+
+// doWith is do with another HTTP client (a longer time limit). path may hold
+// percent-escaped segments; it is then sent exactly as given.
+func (c *Client) doWith(hc *http.Client, ctx context.Context, method, path string, body io.Reader, contentType, bearer string, out any) error {
 	u := *c.base
 	u.Path = path
+	if p, err := url.PathUnescape(path); err == nil && p != path {
+		u.Path, u.RawPath = p, path
+	}
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
 	if err != nil {
 		return err
@@ -244,7 +280,7 @@ func (c *Client) do(ctx context.Context, method, path string, body io.Reader, co
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
-	resp, err := c.http.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		if c.Debug != nil {
 			c.Debug("%s %s -> no response", method, path)
@@ -269,7 +305,11 @@ func (c *Client) do(ctx context.Context, method, path string, body io.Reader, co
 		return &TransportError{Host: c.base.Host, Err: fmt.Errorf("the gateway answered HTTP %d", resp.StatusCode), MaybeSent: true}
 	}
 	if resp.StatusCode >= 300 {
-		return refusal(resp.StatusCode, &env)
+		e := refusal(resp.StatusCode, &env)
+		if n, aerr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); aerr == nil && n > 0 && n <= 86400 {
+			e.RetryAfter = n
+		}
+		return e
 	}
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {
@@ -297,6 +337,36 @@ type CodeRequest struct {
 	DeviceRecipient string `json:"device_recipient"`
 	ClientVersion   string `json:"client_version,omitempty"`
 	KeyProtector    string `json:"key_protector,omitempty"`
+	// WGPublicKey and SSHPublicKey are the two optional keys of a unified
+	// device (docs/PROTOCOL.md, "Unified device"): public halves only.
+	WGPublicKey  string `json:"wg_public_key,omitempty"`
+	SSHPublicKey string `json:"ssh_public_key,omitempty"`
+}
+
+// UnifiedDevice is the `unified_device` block a face with the unified device
+// switched on adds to the code, token and session answers. A nil block means
+// the face ignored the extra keys (it is older, or has the feature off).
+type UnifiedDevice struct {
+	Registers       []string `json:"registers"`
+	WGFingerprint   string   `json:"wg_fingerprint"`
+	SSHFingerprint  string   `json:"ssh_fingerprint"`
+	SSHKeyType      string   `json:"ssh_key_type"`
+	PasskeyRequired bool     `json:"passkey_required"`
+	PasskeyApproved bool     `json:"passkey_approved"`
+	KeysApprovedAt  string   `json:"keys_approved_at"`
+}
+
+// Has reports whether the face registered the part ("vpn" or "git_ssh").
+func (u *UnifiedDevice) Has(part string) bool {
+	if u == nil {
+		return false
+	}
+	for _, r := range u.Registers {
+		if r == part {
+			return true
+		}
+	}
+	return false
 }
 
 // CodeResponse is the RFC 8628 device authorisation response.
@@ -310,6 +380,9 @@ type CodeResponse struct {
 	// DeviceChallenge is an armoured age file sealed to the device_recipient
 	// sent; its plaintext is the device_proof (docs/PROTOCOL.md).
 	DeviceChallenge string `json:"device_challenge"`
+	// UnifiedDevice is what the face understood of the extra keys; nil when
+	// it ignored them.
+	UnifiedDevice *UnifiedDevice `json:"unified_device"`
 }
 
 // StartDeviceCode starts a device authorisation.
@@ -344,6 +417,8 @@ type TokenResponse struct {
 	OrganizationID        int64  `json:"organization_id"`
 	RecipientFingerprint  string `json:"recipient_fingerprint"`
 	SessionExpiresAt      string `json:"session_expires_at"`
+	// UnifiedDevice is set when the face has the unified device switched on.
+	UnifiedDevice *UnifiedDevice `json:"unified_device"`
 }
 
 func (c *Client) token(ctx context.Context, form url.Values) (*TokenResponse, error) {
@@ -415,20 +490,21 @@ func (c *Client) Logout(ctx context.Context, refreshToken string) error {
 // "Session types"): auth_time and exp are Unix epoch seconds (UTC), mfa_time is
 // epoch seconds or null, session_expires_at is ISO-8601 UTC ending in Z.
 type Session struct {
-	Active               bool     `json:"active"`
-	TokenType            string   `json:"token_type"`
-	UserID               int64    `json:"user_id"`
-	DeviceID             int64    `json:"device_id"`
-	OrganizationID       int64    `json:"organization_id"`
-	Recipient            string   `json:"recipient"`
-	RecipientFingerprint string   `json:"recipient_fingerprint"`
-	KeyProtector         string   `json:"key_protector"`
-	KeyProtectorAttested bool     `json:"key_protector_attested"`
-	AMR                  []string `json:"amr"`
-	MFATime              *int64   `json:"mfa_time"`
-	AuthTime             int64    `json:"auth_time"`
-	Exp                  int64    `json:"exp"`
-	SessionExpiresAt     string   `json:"session_expires_at"`
+	Active               bool           `json:"active"`
+	TokenType            string         `json:"token_type"`
+	UserID               int64          `json:"user_id"`
+	DeviceID             int64          `json:"device_id"`
+	OrganizationID       int64          `json:"organization_id"`
+	Recipient            string         `json:"recipient"`
+	RecipientFingerprint string         `json:"recipient_fingerprint"`
+	KeyProtector         string         `json:"key_protector"`
+	KeyProtectorAttested bool           `json:"key_protector_attested"`
+	AMR                  []string       `json:"amr"`
+	MFATime              *int64         `json:"mfa_time"`
+	AuthTime             int64          `json:"auth_time"`
+	Exp                  int64          `json:"exp"`
+	SessionExpiresAt     string         `json:"session_expires_at"`
+	UnifiedDevice        *UnifiedDevice `json:"unified_device"`
 }
 
 // Session returns the device session for the access token.
@@ -483,4 +559,113 @@ func (c *Client) VPNFallback(ctx context.Context, accessToken string) (*VPNFallb
 		return nil, err
 	}
 	return &env.Data, nil
+}
+
+// --- /api/cluster/developer-devices/{enrol,config} ---
+
+// DeveloperDevice is the data of POST /api/cluster/developer-devices/enrol
+// and GET /api/cluster/developer-devices/config (docs/PROTOCOL.md, "Unified
+// device"): the VPN peer and the Git key of this device. It never holds a
+// private key.
+type DeveloperDevice struct {
+	DeveloperDeviceID int64       `json:"developer_device_id"`
+	Registers         []string    `json:"registers"`
+	Complete          bool        `json:"complete"`
+	VPN               *VPNPart    `json:"vpn"`
+	GitSSH            *GitSSHPart `json:"git_ssh"`
+}
+
+// VPNPart is the `vpn` object: every WireGuard parameter except the private
+// key. Error is set when State is "refused".
+type VPNPart struct {
+	State           string          `json:"state"`
+	Error           string          `json:"error"`
+	DeviceID        string          `json:"device_id"`
+	Address         string          `json:"address"`
+	ServerPublicKey string          `json:"server_public_key"`
+	Endpoint        string          `json:"endpoint"`
+	Endpoints       []VPNEndpoint   `json:"endpoints"`
+	AllowedIPs      []string        `json:"allowed_ips"`
+	DNS             []string        `json:"dns"`
+	MTU             int             `json:"mtu"`
+	Test            *bool           `json:"test"`
+	TCPFallback     json.RawMessage `json:"tcp_fallback"`
+	Fingerprint     string          `json:"fingerprint"`
+	// Probe is optional: an address inside the tunnel that `vpn status`
+	// connects to, to tell "data passes" from "handshake only".
+	// It is kept raw: a probe of another shape is ignored (ProbeTarget), it
+	// never makes the whole answer unreadable.
+	Probe json.RawMessage `json:"probe"`
+}
+
+// ProbeTarget returns the `vpn.probe` object, or nil when the face sent
+// none or one this client cannot read.
+func (p *VPNPart) ProbeTarget() *VPNProbe {
+	if len(p.Probe) == 0 {
+		return nil
+	}
+	var pr VPNProbe
+	if json.Unmarshal(p.Probe, &pr) != nil {
+		return nil
+	}
+	return &pr
+}
+
+// VPNProbe is the optional `vpn.probe` object.
+type VPNProbe struct {
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	Protocol string `json:"protocol"`
+}
+
+// VPNEndpoint is one entry of `vpn.endpoints`.
+type VPNEndpoint struct {
+	Kind     string `json:"kind"`
+	Protocol string `json:"protocol"`
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	Endpoint string `json:"endpoint"`
+}
+
+// GitSSHPart is the `git_ssh` object. Error is set for "expired" and
+// "refused".
+type GitSSHPart struct {
+	State       string `json:"state"`
+	Error       string `json:"error"`
+	Host        string `json:"host"`
+	Port        int    `json:"port"`
+	User        string `json:"user"`
+	ExpiresAt   string `json:"expires_at"`
+	Fingerprint string `json:"fingerprint"`
+	KeyType     string `json:"key_type"`
+	// HostKeys is optional: the Git service's SSH host keys, one OpenSSH
+	// public key line each ("ssh-ed25519 AAAA…").
+	HostKeys []string `json:"host_keys"`
+}
+
+const developerDevices = "/api/cluster/developer-devices/"
+
+// EnrolDeveloperDevice creates or confirms this device's VPN peer and Git
+// key. The request has no body: the keys are the ones approved in the
+// browser. It is safe to repeat.
+func (c *Client) EnrolDeveloperDevice(ctx context.Context, accessToken string) (*DeveloperDevice, error) {
+	return c.developerDevice(ctx, http.MethodPost, "enrol", accessToken)
+}
+
+// DeveloperDeviceConfig reads the same answer without changing anything.
+func (c *Client) DeveloperDeviceConfig(ctx context.Context, accessToken string) (*DeveloperDevice, error) {
+	return c.developerDevice(ctx, http.MethodGet, "config", accessToken)
+}
+
+func (c *Client) developerDevice(ctx context.Context, method, leaf, accessToken string) (*DeveloperDevice, error) {
+	var env struct {
+		Data *DeveloperDevice `json:"data"`
+	}
+	if err := c.do(ctx, method, developerDevices+leaf, nil, "", accessToken, &env); err != nil {
+		return nil, err
+	}
+	if env.Data == nil {
+		return nil, fmt.Errorf("unexpected answer from %s", c.base.Host)
+	}
+	return env.Data, nil
 }

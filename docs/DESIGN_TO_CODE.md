@@ -1,6 +1,6 @@
 # denvstack P1: design to code
 
-_Author: Matew Makhatadze._ · client 0.3.0
+_Author: Matew Makhatadze._ · client 0.5.0
 
 How phase P1 ("identity") of the DenvStack developer client maps onto this code, and where the
 client makes a choice the protocol leaves open. The protocol itself (routes, error shape, proof of
@@ -12,8 +12,8 @@ does not repeat it.
 | Phase | Scope | State |
 |---|---|---|
 | P1 "identity" | sign a device in through the browser, show who it is, sign out | this code |
-| P2 | `secrets list\|run\|wipe`: fetch secrets sealed to the device key, cache them sealed, inject them into a process | planned |
-| P3 | hardware key protectors (YubiKey, TPM, Secure Enclave), `secrets export` with guards, `hooks install` | planned |
+| P2 | `secrets list\|keys\|run\|wipe`: fetch secrets sealed to the device key, cache them sealed, inject them into a process | built in 0.5.0 (`internal/cli/secrets*.go`, `internal/secretbundle`); off on every face. See [LOCAL_SECRETS.md](LOCAL_SECRETS.md) |
+| P3 | hardware key protectors (YubiKey, TPM, Secure Enclave), `secrets export` with guards, `hooks install` | not built; `secrets export` waits for an owner decision |
 
 ## Packages
 
@@ -27,6 +27,9 @@ does not repeat it.
 | `internal/config` | `config.toml` (no secret), file names | — |
 | `internal/fsutil` | atomic 0600 writes, lock file around refresh rotation | Refresh grace |
 | `internal/browser` | open the verification address without a shell | Transport rules |
+| `internal/wgkey`, `internal/wgconf` | (0.4.0) WireGuard key pairs and fingerprints; the WireGuard configuration file, with every value checked | Unified device |
+| `internal/sshkey`, `internal/sshconfig` | (0.4.0) the ed25519 SSH key in OpenSSH's encrypted format; the managed block in `~/.ssh/config` | Unified device; [DEVELOPER_DEVICE.md](DEVELOPER_DEVICE.md) |
+| `internal/secretbundle` | (0.5.0) the checks on a local-secrets bundle and opening it in memory; values as byte slices that are overwritten | Local secrets, "The bundle answer" |
 | `internal/wsrelay` | (0.3.0, not part of P1) the WebSocket client of the WireGuard-over-HTTPS relay: TLS, HTTP proxy CONNECT, the wstunnel 11.1.0 upgrade and framing | [VPN_OVER_HTTPS.md](VPN_OVER_HTTPS.md), "Protocol pin" |
 | `internal/vpnhttps` | (0.3.0, not part of P1) the loopback UDP worker, its settings and state files, and the per-user background service (launchd, systemd, Task Scheduler) | [VPN_OVER_HTTPS.md](VPN_OVER_HTTPS.md) |
 | `internal/testutil/fakerelay` | fake of the relay for tests (the real server is covered by `TestInteropWstunnel`) | [VPN_OVER_HTTPS.md](VPN_OVER_HTTPS.md), "The interop rule" |
@@ -90,9 +93,8 @@ Exit codes are listed in the README.
 
 ## Stubbed for later phases
 
-- **P2:** `secrets list|run|wipe`, the sealed-bundle cache (`~/.cache/denvstack`), wipe on
-  `device_revoked` extended to the cache. `devicekey.Open` already decrypts age X25519 data with
-  the unlocked identity, which is what bundle opening needs.
+- **P2:** built in 0.5.0; see [LOCAL_SECRETS.md](LOCAL_SECRETS.md) and [PROTOCOL.md](PROTOCOL.md),
+  "Local secrets", "What the client does (0.5.0)".
 - **P3:** YubiKey (`age-plugin-yubikey`), TPM and Secure Enclave protectors behind the
   `protector.Protector` interface (they age-encrypt the identity to a plugin recipient and report
   `yubikey`, `tpm` or `secure_enclave`); `secrets export` with guards; `hooks install`.

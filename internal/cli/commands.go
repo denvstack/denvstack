@@ -20,6 +20,11 @@ func (a *app) logout(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	// The sealed local secrets bundles of this face go first, signed in or
+	// not (docs/PROTOCOL.md, "Local secrets", "Wipe rules").
+	if n := a.wipeFaceBundles(cfg.Face); n > 0 {
+		a.printf("Deleted the stored secrets bundles of %s (%d).\n", cfg.Face, n)
+	}
 	if hasSession(dir) && cfg.HasDevice() {
 		face, ferr := a.resolveFace(cfg)
 		told := false
@@ -59,11 +64,16 @@ func (a *app) logout(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
+		unified := cfg.WGPublicKey != "" || cfg.SSHPublicKey != ""
+		a.wipeUnified(ctx, cfg)
 		if err := prot.Delete(); err != nil {
 			return fail(ExitKey, "could not delete the device key from %s: %v", prot.Describe(), err)
 		}
 		cfg.ClearDevice()
 		a.printf("Deleted the device key; the next login registers a new device.\n")
+		if unified {
+			a.printf("Deleted this computer's VPN key, its Git SSH key and the SSH host entry with it.\n")
+		}
 	}
 	return config.Save(dir, cfg)
 }
@@ -128,6 +138,13 @@ func (a *app) whoami(ctx context.Context, args []string) error {
 		a.printf("Access token:    expires %s\n", formatTime(time.Unix(s.Exp, 0).UTC().Format(time.RFC3339), a.env.Now()))
 	}
 	a.printf("Session ends:    %s\n", formatTime(s.SessionExpiresAt, a.env.Now()))
+	if ud := s.UnifiedDevice; ud != nil {
+		how := "approved with a passkey"
+		if !ud.PasskeyApproved {
+			how = "NOT approved with a passkey"
+		}
+		a.printf("Registers:       %s (%s)\n", strings.Join(ud.Registers, ", "), how)
+	}
 	return nil
 }
 
@@ -165,6 +182,12 @@ func (a *app) device(_ context.Context, args []string) error {
 	if cfg.KeyCreatedAt != "" {
 		a.printf("Key created:     %s\n", formatAbs(cfg.KeyCreatedAt))
 	}
+	if cfg.WGPublicKey != "" {
+		a.printf("VPN key:         %s%s\n", cfg.WGFingerprint, registeredNote(cfg, "vpn"))
+	}
+	if cfg.SSHPublicKey != "" {
+		a.printf("Git SSH key:     %s (%s, %s)%s\n", cfg.SSHFingerprint, cfg.SSHKeyType, cfg.SSHKeyFile, registeredNote(cfg, "git_ssh"))
+	}
 	switch {
 	case !hasSession(dir):
 		a.printf("Session:         not signed in\n")
@@ -174,6 +197,10 @@ func (a *app) device(_ context.Context, args []string) error {
 		a.printf("Session:         signed in (end unknown)\n")
 	}
 	a.printf("Configuration:   %s\n", dir)
+	if bdir, berr := a.bundleDir(cfg.Face); berr == nil && cfg.Face != "" {
+		// Sealed bundles only; `denvstack secrets wipe` deletes them.
+		a.printf("Secrets cache:   %s (%d sealed bundles)\n", bdir, len(bundleFiles(bdir)))
+	}
 	return nil
 }
 
@@ -200,4 +227,11 @@ func orDash(s string) string {
 // formatEpoch shows Unix epoch seconds (UTC) in local time.
 func formatEpoch(sec int64) string {
 	return time.Unix(sec, 0).Local().Format("2006-01-02 15:04 MST")
+}
+
+func registeredNote(cfg *config.Config, part string) string {
+	if cfg.HasRegistered(part) {
+		return ", registered"
+	}
+	return ", not registered in a current session"
 }

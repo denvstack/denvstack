@@ -45,12 +45,26 @@ binary, against the real server (`TestInteropWstunnel`). A change to `internal/w
 pass the interop test; see "The interop rule" in
 [docs/VPN_OVER_HTTPS.md](docs/VPN_OVER_HTTPS.md).
 
+The unified device (`login`, `vpn setup`, `ssh setup`) is tested against the same fake face,
+with a throw-away home directory and stand-ins for every external program (`ssh-add`,
+`ssh-keygen`, `nmcli`); no test may read or write the real `~/.ssh`, a real key store or a real
+tunnel. Two tests use the real OpenSSH where it is installed: `TestOpenSSHReadsTheKey` and
+`TestSSHAgentAddWithRealOpenSSH` (a private `ssh-agent`, never the login keychain).
+
+On GitHub the macOS test job is **non-blocking** (`test (macOS, non-blocking)`): it runs when a
+macOS runner is available and never decides the result of the run. Run `go test ./...` on a Mac
+before a release.
+
 Rules the code keeps, and that a change must keep:
 
 - nothing printed or logged contains a token, a device code, the device proof, the key or the
-  passphrase (`TestNoSecretInOutput` checks this), nor a proxy password or the relay's tunnel
+  passphrase (`TestNoSecretInOutput` checks this), nor the WireGuard private key, the SSH private
+  key or its passphrase (`noPrivateIn` in `internal/cli/unified_test.go`), nor a proxy password or the relay's tunnel
   descriptor (`TestVPNRunAndNoSecret`);
-- every refusal is one plain sentence, worded only in `internal/cli/errors.go`;
+- every refusal is one plain sentence, worded only in `internal/cli/errors.go` (the states of the
+  VPN and Git parts: `vpnStates` in `vpn_device.go`, `gitStates` in `ssh.go`);
+- a value from the face is written to a WireGuard configuration or to `~/.ssh/config` only after
+  its shape is checked (`internal/wgconf`, `internal/sshconfig`);
 - no new dependency without a good reason; when `go.mod` changes, update the dependency table in
   the README, `NOTICE` and `THIRD_PARTY_NOTICES`.
 

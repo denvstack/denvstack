@@ -1,6 +1,7 @@
 // Package cli implements the denvstack commands: phase P1 ("identity":
-// login, logout, whoami, device, version) and `vpn https`, the client of the
-// WireGuard-over-HTTPS relay.
+// login, logout, whoami, device, version), `vpn https`, the client of the
+// WireGuard-over-HTTPS relay, the unified device (`vpn`, `ssh`) and local
+// secrets (`secrets`).
 package cli
 
 import (
@@ -17,6 +18,8 @@ import (
 	"strings"
 	"time"
 
+	"filippo.io/age"
+
 	"github.com/denvstack/denvstack/internal/authapi"
 	"github.com/denvstack/denvstack/internal/browser"
 	"github.com/denvstack/denvstack/internal/config"
@@ -26,7 +29,7 @@ import (
 
 // Build information, set with -ldflags "-X …/internal/cli.Version=…".
 var (
-	Version = "0.3.2"
+	Version = "0.5.0"
 	Commit  = ""
 )
 
@@ -41,7 +44,13 @@ const (
 	ExitUnavailable = 6 // device sign-in disabled or not configured on the face
 	ExitRateLimited = 7 // the face is rate-limiting this client
 	ExitKey         = 8 // the device key is missing or could not be unlocked
-	ExitInterrupted = 130
+	ExitVPN         = 9 // the DenvStack VPN is not set up or not connected on this computer
+	// `secrets run` returns the command's own exit code once it has started
+	// it; these two follow the shells' convention for a command that could
+	// not be started.
+	ExitNotExecutable = 126
+	ExitNotFound      = 127
+	ExitInterrupted   = 130
 )
 
 // Env holds everything the commands touch outside the process, so tests can
@@ -78,6 +87,28 @@ type Env struct {
 	VPNWorker func(*vpnhttps.Worker)
 	// Executable returns the path of this program; nil asks the OS.
 	Executable func() (string, error)
+	// HomeDir returns the person's home directory (for ~/.ssh); nil asks the
+	// OS. Tests give a temporary directory.
+	HomeDir func() (string, error)
+	// GOOS overrides the operating system the per-system steps are chosen
+	// for (tests only); empty means this build's.
+	GOOS string
+	// Exec runs an external program (ssh-add, ssh-keygen, nmcli); nil runs it.
+	Exec func(ctx context.Context, c Command) ([]byte, error)
+	// LookPath finds an external program; nil uses the PATH.
+	LookPath func(name string) (string, error)
+	// InterfaceAddrs lists this computer's interface addresses; nil asks the OS.
+	InterfaceAddrs func() ([]IfaceAddr, error)
+	// Probe reports whether a TCP connection to addr can be made (`vpn
+	// status`); nil dials with a three-second limit.
+	Probe func(ctx context.Context, addr string) error
+	// Environ returns this process's environment, the base of what `secrets
+	// run` gives the command; nil uses os.Environ.
+	Environ func() []string
+	// TTY opens the controlling terminal, to ask for a passphrase when
+	// standard input belongs to the command of `secrets run`; nil opens
+	// /dev/tty (CONIN$ on Windows).
+	TTY func() (*os.File, error)
 }
 
 // DefaultEnv is the real environment.
@@ -91,12 +122,23 @@ type app struct {
 	debug bool
 	dir   string
 	in    *bufio.Reader
+	// identity is the unlocked device key, kept for the life of this one
+	// command so that a passphrase is asked once.
+	identity *age.X25519Identity
+	// stdinIsTheCommands: standard input must not be read by this program
+	// (`secrets run` hands it to the command untouched).
+	stdinIsTheCommands bool
 }
 
 // exitError carries an exit code and one plain sentence.
 type exitError struct {
 	code int
 	msg  string
+	// silent: the sentence was already given (in a --json document), or the
+	// code is the exit code of the command `secrets run` started.
+	silent bool
+	// server is the face's refusal code, when the error words one.
+	server string
 }
 
 func (e *exitError) Error() string { return e.msg }
@@ -111,12 +153,18 @@ Usage:
   denvstack [--face URL] [--debug] <command> [flags]
 
 Commands:
-  login     sign this device in through the browser (device authorisation)
-  logout    end the device session (--forget-device also deletes the device key)
+  login     sign this device in through the browser (device authorisation);
+            also registers a VPN key and a Git SSH key where the face offers it
+  logout    end the device session (--forget-device also deletes the device key
+            and everything made with it)
   whoami    show who this device is signed in as (asks the face)
-  device    show this device: name, key fingerprint, protector, session end
+  device    show this device: name, key fingerprints, protector, session end
+  vpn       set up and check the DenvStack VPN for this computer (setup, status, clean)
   vpn https carry WireGuard inside HTTPS for networks that block it
             (configure, run, start, stop, status; see "denvstack vpn https --help")
+  ssh       set up and check git over SSH for this computer (setup, status, add)
+  secrets   run a command with an app's secrets in its environment, through the
+            DenvStack VPN (list, keys, run, wipe; see "denvstack secrets --help")
   version   print the client version
 
 Global flags:
@@ -133,6 +181,10 @@ func Run(ctx context.Context, args []string, env *Env) int {
 	}
 	if env.Now == nil {
 		env.Now = time.Now
+	}
+	if env.Getenv(askpassAddrEnv) != "" {
+		// Started by ssh-add as its passphrase helper (unified.go).
+		return askpassMain(env)
 	}
 	gfs := flag.NewFlagSet("denvstack", flag.ContinueOnError)
 	gfs.SetOutput(io.Discard)
@@ -163,6 +215,10 @@ func Run(ctx context.Context, args []string, env *Env) int {
 		err = a.device(ctx, cargs)
 	case "vpn":
 		err = a.vpn(ctx, cargs)
+	case "ssh":
+		err = a.ssh(ctx, cargs)
+	case "secrets":
+		err = a.secrets(ctx, cargs)
 	case "version":
 		err = a.version(cargs)
 	case "help", "-h", "--help":
@@ -178,6 +234,10 @@ func Run(ctx context.Context, args []string, env *Env) int {
 	code, msg := a.explain(ctx, err)
 	if code == ExitOK {
 		return ExitOK
+	}
+	var ee *exitError
+	if errors.As(err, &ee) && ee.silent {
+		return code
 	}
 	fmt.Fprintf(env.Stderr, "denvstack: %s\n", msg)
 	return code

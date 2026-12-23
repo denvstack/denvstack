@@ -46,3 +46,22 @@ func TestDirOverride(t *testing.T) {
 		t.Fatal(d)
 	}
 }
+
+func TestCacheDir(t *testing.T) {
+	env := map[string]string{}
+	get := func(k string) string { return env[k] }
+	// The system's place by default.
+	d, err := CacheDir(get)
+	if err != nil || filepath.Base(d) != "denvstack" {
+		t.Fatalf("%q %v", d, err)
+	}
+	// A configuration directory given by hand keeps the cache inside it.
+	env[EnvConfigDir] = filepath.Join("x", "conf")
+	if d, _ = CacheDir(get); d != filepath.Join("x", "conf", "cache") {
+		t.Fatalf("%q", d)
+	}
+	env[EnvCacheDir] = filepath.Join("y", "cache")
+	if d, _ = CacheDir(get); d != filepath.Join("y", "cache") {
+		t.Fatalf("%q", d)
+	}
+}

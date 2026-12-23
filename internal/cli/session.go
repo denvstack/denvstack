@@ -50,6 +50,9 @@ func (a *app) lock(ctx context.Context) (*fsutil.Lock, error) {
 
 // loadIdentity unlocks the device key and checks it is the configured one.
 func (a *app) loadIdentity(cfg *config.Config) (*age.X25519Identity, error) {
+	if a.identity != nil && a.identity.Recipient().String() == cfg.Recipient {
+		return a.identity, nil
+	}
 	prot, err := a.protectorFor(cfg.Protector)
 	if err != nil {
 		return nil, err
@@ -65,6 +68,7 @@ func (a *app) loadIdentity(cfg *config.Config) (*age.X25519Identity, error) {
 	if id.Recipient().String() != cfg.Recipient {
 		return nil, fail(ExitKey, "the stored device key does not match the configured device; run `denvstack logout --forget-device`, then `denvstack login`")
 	}
+	a.identity = id
 	return id, nil
 }
 
@@ -145,9 +149,18 @@ func (a *app) applyRefusal(cfg *config.Config, err error) {
 	if !ok {
 		return
 	}
+	if wipeBundles[e.Code] {
+		// The sealed local secrets bundles of this face go first
+		// (docs/PROTOCOL.md, "Local secrets", "Wipe rules").
+		a.wipeFaceBundles(cfg.Face)
+	}
 	switch {
 	case wipeDevice[e.Code]:
 		removeSession(a.dir)
+		// The WireGuard and SSH private keys, the VPN configuration and the
+		// SSH host entry go with the device key (docs/PROTOCOL.md, "Removal").
+		a.wipeUnified(context.Background(), cfg)
+		a.identity = nil
 		if prot, perr := a.protectorFor(cfg.Protector); perr == nil {
 			if derr := prot.Delete(); derr != nil {
 				a.warnf("could not delete the revoked device key from %s", prot.Describe())
@@ -157,7 +170,16 @@ func (a *app) applyRefusal(cfg *config.Config, err error) {
 		_ = config.Save(a.dir, cfg)
 	case wipeSession[e.Code]:
 		removeSession(a.dir)
+		if retireWG[e.Code] {
+			a.retireWGKey(cfg, true)
+		}
 		cfg.ClearSession()
+		_ = config.Save(a.dir, cfg)
+	case e.Code == "approval_required":
+		// The face removed the peer and the Git key: a new approval is
+		// needed, and a new WireGuard key with it. The session is kept.
+		a.retireWGKey(cfg, true)
+		cfg.Registers, cfg.KeysApprovedAt = "", ""
 		_ = config.Save(a.dir, cfg)
 	}
 }

@@ -1,5 +1,7 @@
 // Package fakeauth is an in-memory httptest fake of auth-api's developer
-// device authorisation routes (docs/PROTOCOL.md), for client tests. It is not a security
+// device authorisation routes and of the cluster service's device routes
+// (docs/PROTOCOL.md, including "Unified device" and "Local secrets"), for
+// client tests. It is not a security
 // reference: it implements only what the client depends on, including the
 // proof of possession (a real age challenge sealed to the device recipient),
 // the refresh grace rule and the error shape.
@@ -21,6 +23,8 @@ import (
 	"filippo.io/age/armor"
 
 	"github.com/denvstack/denvstack/internal/devicekey"
+	"github.com/denvstack/denvstack/internal/sshkey"
+	"github.com/denvstack/denvstack/internal/wgkey"
 )
 
 // Poll outcomes for the device-code grant script.
@@ -86,6 +90,10 @@ type Device struct {
 	Name       string
 	State      string // active, signed_out, suspended, revoked, expired
 	SessionEnd time.Time
+	// Unified device: the public keys the approval registered.
+	WG, SSH, SSHType string
+	PasskeyApproved  bool
+	KeysApprovedAt   time.Time
 }
 
 // Server is the fake.
@@ -136,6 +144,52 @@ type Server struct {
 	// NoFallbackRoute makes it answer 404, like a face older than the route.
 	NoFallbackRoute bool
 
+	// Unified is auth-api's DEVICE_UNIFIED_ENABLED: read wg_public_key and
+	// ssh_public_key on /device/code and answer `unified_device`. Off (the
+	// default) the two fields are not read at all, as on every face today.
+	Unified bool
+	// ApproveWithoutPasskey records the approval as made without a passkey.
+	ApproveWithoutPasskey bool
+	// DeveloperDevices is the cluster service's DEVELOPER_DEVICES_ENABLED;
+	// off, both device routes answer 503 developer_devices_disabled.
+	DeveloperDevices bool
+	// NoDeveloperDeviceRoutes makes them answer 404 with no body, like a
+	// face older than the routes.
+	NoDeveloperDeviceRoutes bool
+	// EnrolError, if set, is the refusal of the whole call (both routes),
+	// with EnrolStatus; RemovedReason goes into data.removed_reason.
+	EnrolError    string
+	EnrolStatus   int
+	RemovedReason string
+	// VPNState / GitState override the state of a part ("" = active when
+	// the device registered that key); VPNError / GitError are its `error`.
+	VPNState, VPNError string
+	GitState, GitError string
+	// VPNTest is `vpn.test` (nil leaves the key out).
+	VPNTest *bool
+	// VPNDNS is `vpn.dns`.
+	VPNDNS []string
+	// VPNOverride replaces single keys of the active `vpn` object.
+	VPNOverride map[string]any
+	// GitOverride replaces single keys of the active `git_ssh` object.
+	GitOverride map[string]any
+	// RetiredWG holds WireGuard public keys the VPN never accepts again.
+	RetiredWG map[string]bool
+	// ServerWGKey is the VPN server's public key in the answers.
+	ServerWGKey string
+	EnrolCalls  int
+	ConfigCalls int
+	EnrolBodies []string // the body of every enrol request ("" when none)
+
+	// VPNProbe is the optional `vpn.probe` object (nil leaves the key out).
+	VPNProbe map[string]any
+	// GitHostKeys is the optional `git_ssh.host_keys` (nil leaves it out).
+	GitHostKeys []string
+
+	// Local secrets (docs/PROTOCOL.md, "Local secrets"): the fields are in
+	// localsecrets.go.
+	localSecrets
+
 	LastCode      map[string]string // last /device/code body
 	Paths         []string          // "METHOD /path" of every request
 	Issued        []string          // every secret issued: device codes, proofs, access and refresh tokens
@@ -145,6 +199,7 @@ type Server struct {
 	Events        []string          // "refreshed", "grace_used", "replayed", "possession_failed"
 	Devices       map[int64]*Device
 
+	enrolled map[int64]bool
 	codes    map[string]*code
 	refresh  map[string]*rt
 	access   map[string]int64
@@ -156,6 +211,7 @@ type Server struct {
 type code struct {
 	recipient, protector, name string
 	proof                      string
+	wg, ssh, sshType           string
 }
 
 type rt struct {
@@ -179,7 +235,10 @@ func New() *Server {
 		MinVersion:  "0.1.0",
 		GraceWindow: 60 * time.Second,
 		Now:         time.Now,
+		RetiredWG:   map[string]bool{},
+		enrolled:    map[int64]bool{},
 	}
+	_, s.ServerWGKey, _ = wgkey.Generate()
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/auth/device/code", s.code)
 	mux.HandleFunc("POST /api/auth/device/token", s.token)
@@ -187,6 +246,11 @@ func New() *Server {
 	mux.HandleFunc("GET /api/auth/device/session", s.session)
 	mux.HandleFunc("GET /api/auth/device/client-policy", s.policy)
 	mux.HandleFunc("GET /api/cluster/vpn/device/fallback", s.fallback)
+	mux.HandleFunc("POST /api/cluster/developer-devices/enrol", s.developerDevice(true))
+	mux.HandleFunc("GET /api/cluster/developer-devices/config", s.developerDevice(false))
+	mux.HandleFunc("GET /api/cluster/local-secrets/environments", s.secretsList)
+	mux.HandleFunc("GET /api/cluster/local-secrets/environments/{env}/services/{service}/keys", s.secretsKeys)
+	mux.HandleFunc("POST /api/cluster/environments/{env}/secrets/local-bundle", s.secretsBundle)
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.Paths = append(s.Paths, r.Method+" "+r.URL.Path)
@@ -324,6 +388,29 @@ func (s *Server) code(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, "invalid_request", "invalid", nil)
 		return
 	}
+	// The two extra keys are read only while the unified device is on.
+	var wg, ssh, sshType string
+	if s.Unified {
+		if v := body["wg_public_key"]; v != "" {
+			if !wgkey.Valid(v) {
+				s.writeErr(w, "invalid_wg_public_key", "invalid", nil)
+				return
+			}
+			wg = v
+		}
+		if v := body["ssh_public_key"]; v != "" {
+			p, err := sshkey.ParsePublic(v)
+			if err == sshkey.ErrUnsupportedType {
+				s.writeErr(w, "unsupported_ssh_key_type", "invalid", nil)
+				return
+			}
+			if err != nil {
+				s.writeErr(w, "invalid_ssh_public_key", "invalid", nil)
+				return
+			}
+			ssh, sshType = p.Line, p.Type
+		}
+	}
 	dc := s.secret("")
 	proof := s.secret(devicekey.ProofPrefix)
 	sealTo, plaintext := body["device_recipient"], proof
@@ -335,17 +422,53 @@ func (s *Server) code(w http.ResponseWriter, r *http.Request) {
 		plaintext = s.ChallengePlaintext
 	}
 	s.codes[dc] = &code{recipient: body["device_recipient"], protector: body["key_protector"],
-		name: body["device_name"], proof: proof}
+		name: body["device_name"], proof: proof, wg: wg, ssh: ssh, sshType: sshType}
 	s.interval = s.Interval
 	uri := "https://dev.denvstack.example/device"
-	writeJSON(w, 200, map[string]any{
+	answer := map[string]any{
 		"success": true, "message": "ok",
 		"device_code": dc, "user_code": "WDJB-MJHT",
 		"verification_uri":          uri,
 		"verification_uri_complete": uri + "?user_code=WDJB-MJHT",
 		"expires_in":                600, "interval": s.Interval,
 		"device_challenge": s.seal(sealTo, plaintext),
-	})
+	}
+	if s.Unified {
+		ud := unifiedView(wg, ssh, sshType)
+		ud["passkey_required"] = wg != "" || ssh != ""
+		answer["unified_device"] = ud
+	}
+	writeJSON(w, 200, answer)
+}
+
+// unifiedView is the `unified_device` block for a pair of public keys.
+func unifiedView(wg, ssh, sshType string) map[string]any {
+	regs := []string{"secrets"}
+	out := map[string]any{"wg_fingerprint": nil, "ssh_fingerprint": nil, "ssh_key_type": nil}
+	if wg != "" {
+		regs = append(regs, "vpn")
+		fp, _ := wgkey.Fingerprint(wg)
+		out["wg_fingerprint"] = fp
+	}
+	if ssh != "" {
+		regs = append(regs, "git_ssh")
+		if p, err := sshkey.ParsePublic(ssh); err == nil {
+			out["ssh_fingerprint"] = p.Fingerprint
+		}
+		out["ssh_key_type"] = sshType
+	}
+	out["registers"] = regs
+	return out
+}
+
+func (s *Server) deviceUnified(dev *Device) map[string]any {
+	ud := unifiedView(dev.WG, dev.SSH, dev.SSHType)
+	ud["passkey_approved"] = dev.PasskeyApproved
+	ud["keys_approved_at"] = nil
+	if !dev.KeysApprovedAt.IsZero() {
+		ud["keys_approved_at"] = dev.KeysApprovedAt.UTC().Format("2006-01-02T15:04:05Z")
+	}
+	return ud
 }
 
 func (s *Server) issue(w http.ResponseWriter, dev *Device) string {
@@ -354,14 +477,18 @@ func (s *Server) issue(w http.ResponseWriter, dev *Device) string {
 	s.access[access] = dev.ID
 	s.refresh[refresh] = &rt{device: dev.ID}
 	fp, _ := devicekey.Fingerprint(dev.Recipient)
-	writeJSON(w, 200, map[string]any{
+	answer := map[string]any{
 		"success": true, "message": "Device signed in",
 		"access_token": access, "token_type": "Bearer", "expires_in": 600,
 		"refresh_token": refresh, "refresh_token_expires_in": 43190,
 		"device_id": dev.ID, "organization_id": 100,
 		"recipient_fingerprint": fp,
 		"session_expires_at":    dev.SessionEnd.UTC().Format("2006-01-02T15:04:05Z"),
-	})
+	}
+	if s.Unified {
+		answer["unified_device"] = s.deviceUnified(dev)
+	}
+	writeJSON(w, 200, answer)
 	return refresh
 }
 
@@ -453,6 +580,17 @@ func (s *Server) deviceCodeGrant(w http.ResponseWriter, r *http.Request) {
 		}
 		dev.Protector, dev.Name, dev.State = c.protector, c.name, "active"
 		dev.SessionEnd = s.Now().Add(12 * time.Hour)
+		if s.Unified {
+			if dev.WG != c.wg || dev.SSH != c.ssh {
+				delete(s.enrolled, dev.ID) // other keys: the old peer and key are removed
+			}
+			dev.WG, dev.SSH, dev.SSHType = c.wg, c.ssh, c.sshType
+			dev.PasskeyApproved = (c.wg != "" || c.ssh != "") && !s.ApproveWithoutPasskey
+			dev.KeysApprovedAt = time.Time{}
+			if dev.PasskeyApproved {
+				dev.KeysApprovedAt = s.Now()
+			}
+		}
 		for _, v := range s.refresh { // renewal ends old refresh credentials
 			if v.device == dev.ID {
 				v.ended = true
@@ -581,13 +719,171 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 	if s.SessionMFATimeNull {
 		mfa = nil
 	}
-	writeJSON(w, 200, map[string]any{"success": true, "message": "ok", "data": map[string]any{
+	data := map[string]any{
 		"active": true, "token_type": "device_session", "user_id": 42, "device_id": dev.ID,
 		"organization_id": 100, "recipient": dev.Recipient, "recipient_fingerprint": fp,
 		"key_protector": dev.Protector, "key_protector_attested": false,
 		"amr": []string{"pwd", "otp"}, "mfa_time": mfa, "auth_time": 1765350060,
 		"exp": 1765350600, "session_expires_at": dev.SessionEnd.UTC().Format("2006-01-02T15:04:05Z"),
-	}})
+	}
+	if s.Unified {
+		data["unified_device"] = s.deviceUnified(dev)
+	}
+	writeJSON(w, 200, map[string]any{"success": true, "message": "ok", "data": data})
+}
+
+// developerDevice is the cluster service's POST …/developer-devices/enrol
+// (write) and GET …/config: the VPN peer and the Git key of the device that
+// holds the access token (docs/PROTOCOL.md, "Enrolment"). Refusals use the
+// cluster service's envelope.
+func (s *Server) developerDevice(write bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		refuse := func(status int, code string, data any) {
+			writeJSON(w, status, map[string]any{"success": false, "error": code,
+				"errors": []map[string]string{{"error_code": code}}, "message": "refused", "data": data})
+		}
+		if s.NoDeveloperDeviceRoutes {
+			w.WriteHeader(404)
+			return
+		}
+		if !s.DeveloperDevices {
+			refuse(503, "developer_devices_disabled", nil)
+			return
+		}
+		if s.EnrolError != "" {
+			var data any
+			if s.RemovedReason != "" {
+				data = map[string]any{"removed_reason": s.RemovedReason}
+			}
+			refuse(s.EnrolStatus, s.EnrolError, data)
+			return
+		}
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		id, ok := s.access[tok]
+		if tok == "" {
+			refuse(401, "device_session_required", nil)
+			return
+		}
+		if !ok {
+			refuse(401, "invalid_token", nil)
+			return
+		}
+		dev := s.Devices[id]
+		if code := stateCode(dev); code != "" {
+			refuse(401, code, nil)
+			return
+		}
+		if write {
+			var buf bytes.Buffer
+			_, _ = buf.ReadFrom(r.Body)
+			s.EnrolBodies = append(s.EnrolBodies, buf.String())
+			if buf.Len() > 0 {
+				refuse(400, "unexpected_body", nil)
+				return
+			}
+		}
+		switch {
+		case !s.Unified:
+			refuse(409, "unified_device_not_enabled", nil)
+			return
+		case dev.WG == "" && dev.SSH == "":
+			refuse(409, "no_device_keys", nil)
+			return
+		case !dev.PasskeyApproved:
+			refuse(403, "passkey_approval_required", nil)
+			return
+		case !write && !s.enrolled[dev.ID]:
+			refuse(404, "not_enrolled", nil)
+			return
+		}
+		if write {
+			s.EnrolCalls++
+			s.enrolled[dev.ID] = true
+		} else {
+			s.ConfigCalls++
+		}
+		vpn, git := s.vpnPart(dev), s.gitPart(dev)
+		done := func(p map[string]any) bool { return p["state"] == "active" || p["state"] == "not_requested" }
+		regs := []string{"secrets"}
+		if dev.WG != "" {
+			regs = append(regs, "vpn")
+		}
+		if dev.SSH != "" {
+			regs = append(regs, "git_ssh")
+		}
+		writeJSON(w, 200, map[string]any{"success": true, "message": "Developer device", "data": map[string]any{
+			"developer_device_id": dev.ID, "registers": regs, "complete": done(vpn) && done(git),
+			"vpn": vpn, "git_ssh": git}})
+	}
+}
+
+func (s *Server) vpnPart(dev *Device) map[string]any {
+	switch {
+	case dev.WG == "":
+		return map[string]any{"state": "not_requested"}
+	case s.RetiredWG[dev.WG]:
+		return map[string]any{"state": "refused", "error": "wg_key_retired"}
+	case s.VPNState != "" && s.VPNState != "active":
+		p := map[string]any{"state": s.VPNState}
+		if s.VPNError != "" {
+			p["error"] = s.VPNError
+		}
+		return p
+	}
+	fp, _ := wgkey.Fingerprint(dev.WG)
+	dns := s.VPNDNS
+	if dns == nil {
+		dns = []string{}
+	}
+	p := map[string]any{
+		"state": "active", "device_id": "dev_01JTESTDEVICE", "address": "100.72.0.10",
+		"server_public_key": s.ServerWGKey, "endpoint": "vpn.example.com:51821",
+		"endpoints": []map[string]any{
+			{"kind": "standard", "protocol": "udp", "host": "vpn.example.com", "port": 51821, "endpoint": "vpn.example.com:51821"},
+			{"kind": "restricted_udp", "protocol": "udp", "host": "vpn.example.com", "port": 443, "endpoint": "vpn.example.com:443"},
+		},
+		"endpoint_public_address": nil, "allowed_ips": []string{"198.51.100.0/24"}, "dns": dns,
+		"mtu": 1380, "fingerprint": fp,
+	}
+	if s.VPNTest != nil {
+		p["test"] = *s.VPNTest
+	}
+	if s.VPNProbe != nil {
+		p["probe"] = s.VPNProbe
+	}
+	if s.Fallback != nil {
+		p["tcp_fallback"] = s.Fallback
+	}
+	for k, v := range s.VPNOverride {
+		p[k] = v
+	}
+	return p
+}
+
+func (s *Server) gitPart(dev *Device) map[string]any {
+	switch {
+	case dev.SSH == "":
+		return map[string]any{"state": "not_requested"}
+	case s.GitState != "" && s.GitState != "active":
+		p := map[string]any{"state": s.GitState}
+		if s.GitError != "" {
+			p["error"] = s.GitError
+		}
+		return p
+	}
+	sp, _ := sshkey.ParsePublic(dev.SSH)
+	p := map[string]any{"state": "active", "host": "git.example.com", "port": 2222, "user": "git",
+		"expires_at":  dev.KeysApprovedAt.Add(90 * 24 * time.Hour).UTC().Format("2006-01-02T15:04:05Z"),
+		"fingerprint": sp.Fingerprint, "key_type": dev.SSHType}
+	if s.GitHostKeys != nil {
+		p["host_keys"] = s.GitHostKeys
+	}
+	for k, v := range s.GitOverride {
+		p[k] = v
+	}
+	return p
 }
 
 // fallback is cluster-api's GET /api/cluster/vpn/device/fallback: the relay

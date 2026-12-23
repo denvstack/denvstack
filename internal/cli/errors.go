@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/denvstack/denvstack/internal/authapi"
 	"github.com/denvstack/denvstack/internal/protector"
@@ -56,6 +57,18 @@ var refusals = map[string]refusal{
 	"vpn_disabled":            {ExitUnavailable, "The VPN is not switched on for this face."},
 	"device_read_disabled":    {ExitUnavailable, "This face does not give the VPN-over-HTTPS settings to a device sign-in; give them with `denvstack vpn https configure --from-file` or the flags."},
 	"auth_unavailable":        {ExitUnavailable, "The face could not check this device's session just now; try again in a minute."},
+	// The unified device (docs/PROTOCOL.md, "Unified device"): POST /device/code.
+	"invalid_wg_public_key":    {ExitError, "The face refused this computer's VPN key as malformed; run `denvstack logout --forget-device`, then `denvstack login`."},
+	"invalid_ssh_public_key":   {ExitError, "The face refused this computer's Git SSH key as malformed; run `denvstack logout --forget-device`, then `denvstack login`."},
+	"unsupported_ssh_key_type": {ExitError, "The face accepts only ed25519 SSH keys (plain or on a security key)."},
+	// POST /api/cluster/developer-devices/enrol and GET …/config.
+	"unexpected_body":            {ExitError, "The face refused the request because it carried a body; this is a fault in this client, please report it."},
+	"passkey_approval_required":  {ExitDenied, "This computer was not approved with a passkey, which the VPN key and the Git key need; run `denvstack login` and approve with a passkey."},
+	"approval_required":          {ExitSignIn, "The face removed this computer's VPN peer and Git key, so it must be approved again; run `denvstack login` (it makes a new VPN key) and approve with a passkey."},
+	"no_device_keys":             {ExitUsage, "This device registered neither a VPN key nor a Git SSH key; run `denvstack login` without --secrets-only."},
+	"unified_device_not_enabled": {ExitUnavailable, "This face's sign-in service does not register VPN or Git keys (the feature is switched off); the secrets sign-in is unaffected."},
+	"developer_devices_disabled": {ExitUnavailable, "This face does not set up a VPN or a Git key for a device sign-in (the feature is switched off); nothing was changed and the secrets sign-in is unaffected."},
+	"not_enrolled":               {ExitUsage, "This device has no VPN peer and no Git key on the face yet; run `denvstack vpn setup` or `denvstack ssh setup`."},
 }
 
 // explain turns an error into an exit code and one sentence.
@@ -84,6 +97,10 @@ func (a *app) explain(ctx context.Context, err error) (int, string) {
 func describeRefusal(e *authapi.Error) (int, string) {
 	if e.Code == "client_version_unsupported" && e.MinimumClientVersion != "" {
 		return ExitUnavailable, fmt.Sprintf("This denvstack (%s) is too old; version %s or later is needed.", Version, e.MinimumClientVersion)
+	}
+	if e.Code == "approval_required" && plainWord(e.RemovedReason) {
+		r := refusals[e.Code]
+		return r.code, strings.Replace(r.msg, "so it must", "(reason: "+strings.ReplaceAll(e.RemovedReason, "_", " ")+"), so it must", 1)
 	}
 	if r, ok := refusals[e.Code]; ok {
 		return r.code, r.msg
@@ -130,4 +147,18 @@ func msgVPNPortBusy(listen string) string {
 
 func msgVPNReminder(listen string, mtu int) string {
 	return fmt.Sprintf("The WireGuard profile for this route needs `Endpoint = %s` and `MTU = %d`.", listen, mtu)
+}
+
+// plainWord reports whether s is a short code of lower-case letters, digits
+// and underscores: the only shape of server text that is shown as it came.
+func plainWord(s string) bool {
+	if s == "" || len(s) > 40 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') {
+			return false
+		}
+	}
+	return true
 }

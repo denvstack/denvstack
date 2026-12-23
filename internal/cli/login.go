@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"net/url"
+	"strings"
 	"time"
 
 	"filippo.io/age"
@@ -20,6 +21,7 @@ func (a *app) login(ctx context.Context, args []string) error {
 	deviceName := fs.String("device-name", "", "name shown on the approval page (default: this computer's host name)")
 	protFlag := fs.String("protector", "auto", "where to keep a new device key: auto, keychain or file")
 	noBrowser := fs.Bool("no-browser", false, "do not try to open the browser")
+	secretsOnly := fs.Bool("secrets-only", false, "register the secrets key only: make and send no VPN key and no Git SSH key")
 	if err := a.parseCmd("login", fs, args); err != nil {
 		return err
 	}
@@ -38,7 +40,15 @@ func (a *app) login(ctx context.Context, args []string) error {
 	}
 	if cfg.Face != "" && cfg.Face != face {
 		a.warnf("switching face from %s to %s; the previous session on this computer is forgotten (the device key is kept)", cfg.Face, face)
+		if n := a.wipeFaceBundles(cfg.Face); n > 0 {
+			a.warnf("the stored secrets bundles of %s were deleted (%d)", cfg.Face, n)
+		}
 		removeSession(dir)
+		if cfg.WGPublicKey != "" || cfg.SSHPublicKey != "" {
+			// The VPN key and the Git SSH key belong to one face.
+			a.warnf("the VPN key, the Git SSH key and the SSH host entry made for %s are deleted", cfg.Face)
+			a.wipeUnified(ctx, cfg)
+		}
 		cfg.ClearSession()
 	}
 	cfg.Face = face
@@ -65,15 +75,35 @@ func (a *app) login(ctx context.Context, args []string) error {
 		return err
 	}
 
-	cr, err := c.StartDeviceCode(ctx, authapi.CodeRequest{
+	// The unified device (docs/PROTOCOL.md, "Unified device"): offer a VPN
+	// key and a Git SSH key with the sign-in. New keys stay in memory until
+	// the face says it registered them, so an older face leaves no trace.
+	var pk *pendingKeys
+	req := authapi.CodeRequest{
 		ClientID:        authapi.ClientID,
 		DeviceName:      cfg.DeviceName,
 		OS:              osName(),
 		DeviceRecipient: cfg.Recipient,
 		ClientVersion:   Version,
 		KeyProtector:    cfg.KeyProtector,
-	})
+	}
+	if !*secretsOnly {
+		if pk, err = a.prepareUnifiedKeys(cfg, face); err != nil {
+			return err
+		}
+		req.WGPublicKey = pk.wgPub
+		if pk.sshPub != nil {
+			req.SSHPublicKey = pk.sshPub.Line
+		}
+	}
+	cr, err := c.StartDeviceCode(ctx, req)
 	if err != nil {
+		return err
+	}
+	if err := a.persistUnifiedKeys(cfg, pk, cr.UnifiedDevice, face); err != nil {
+		return err
+	}
+	if err := config.Save(dir, cfg); err != nil {
 		return err
 	}
 	allowHTTP := isLoopbackFace(face)
@@ -98,7 +128,19 @@ func (a *app) login(ctx context.Context, args []string) error {
 
 	a.printf("To approve this device, open\n\n    %s\n\nand enter the code\n\n    %s\n\n", cr.VerificationURI, cr.UserCode)
 	a.printf("Device:          %s\n", cfg.DeviceName)
-	a.printf("Key fingerprint: %s (check that the page shows the same)\n\n", cfg.RecipientFingerprint)
+	a.printf("Key fingerprint: %s (check that the page shows the same)\n", cfg.RecipientFingerprint)
+	if ud := cr.UnifiedDevice; ud != nil && pk != nil {
+		if ud.Has("vpn") {
+			a.printf("VPN key:         %s\n", pk.wgFP)
+		}
+		if ud.Has("git_ssh") && pk.sshPub != nil {
+			a.printf("Git SSH key:     %s (%s)\n", pk.sshPub.Fingerprint, pk.sshPub.Type)
+		}
+		if ud.PasskeyRequired {
+			a.printf("The approval page will ask for a passkey; an authenticator code is not enough for a VPN key or a Git key.\n")
+		}
+	}
+	a.printf("\n")
 	if cr.VerificationURIComplete != "" && checkVerificationURI(cr.VerificationURIComplete, allowHTTP) {
 		if *noBrowser {
 			a.printf("Or open %s\n", cr.VerificationURIComplete)
@@ -117,6 +159,13 @@ func (a *app) login(ctx context.Context, args []string) error {
 	if tr.RecipientFingerprint != "" && tr.RecipientFingerprint != cfg.RecipientFingerprint {
 		return fail(ExitError, "the face approved a different key fingerprint (%s) from this device's (%s); nothing was stored", tr.RecipientFingerprint, cfg.RecipientFingerprint)
 	}
+	ud := tr.UnifiedDevice
+	if ud.Has("vpn") && ud.WGFingerprint != "" && ud.WGFingerprint != cfg.WGFingerprint {
+		return fail(ExitError, "the face approved a different VPN key fingerprint (%s) from this computer's (%s); nothing was stored", ud.WGFingerprint, orDash(cfg.WGFingerprint))
+	}
+	if ud.Has("git_ssh") && ud.SSHFingerprint != "" && ud.SSHFingerprint != cfg.SSHFingerprint {
+		return fail(ExitError, "the face approved a different SSH key fingerprint (%s) from this computer's (%s); nothing was stored", ud.SSHFingerprint, orDash(cfg.SSHFingerprint))
+	}
 	l, err := a.lock(ctx)
 	if err != nil {
 		return err
@@ -128,12 +177,54 @@ func (a *app) login(ctx context.Context, args []string) error {
 	cfg.DeviceID = tr.DeviceID
 	cfg.OrganizationID = tr.OrganizationID
 	cfg.SessionExpiresAt = tr.SessionExpiresAt
+	cfg.Registers, cfg.KeysApprovedAt = "", ""
+	if ud != nil {
+		cfg.Registers, cfg.KeysApprovedAt = strings.Join(ud.Registers, ","), ud.KeysApprovedAt
+		if !ud.Has("vpn") && cfg.WGPublicKey != "" {
+			// This approval carried no VPN key, so the face removes the peer
+			// of the earlier one, and that key can never come back.
+			a.retireWGKey(cfg, true)
+		}
+	}
 	if err := config.Save(dir, cfg); err != nil {
 		return err
 	}
 	a.printf("\nSigned in: device %d in organisation %d on %s.\nThe device session ends %s.\n",
 		tr.DeviceID, tr.OrganizationID, face, formatTime(tr.SessionExpiresAt, a.env.Now()))
+	a.loginUnifiedSummary(pk, ud)
 	return nil
+}
+
+// loginUnifiedSummary says plainly what the sign-in registered beyond the
+// secrets key, and what it did not.
+func (a *app) loginUnifiedSummary(pk *pendingKeys, ud *authapi.UnifiedDevice) {
+	if pk == nil {
+		return // --secrets-only: nothing was offered
+	}
+	if ud == nil {
+		a.printf("No VPN key and no Git SSH key were registered: this face does not offer that yet (it is older than the feature, or has it switched off). Only the secrets sign-in is set up, and no new key was kept on this computer.\n")
+		return
+	}
+	vpn, git := ud.Has("vpn"), ud.Has("git_ssh")
+	if !vpn {
+		a.printf("No VPN key was registered by this face.\n")
+	}
+	if !git {
+		a.printf("No Git SSH key was registered by this face.\n")
+	}
+	if !vpn && !git {
+		return
+	}
+	if !ud.PasskeyApproved {
+		a.printf("The approval was not made with a passkey, so the VPN key and the Git SSH key cannot be used yet; run `denvstack login` again and approve with a passkey.\n")
+		return
+	}
+	if vpn {
+		a.printf("VPN key registered. Next: `denvstack vpn setup`.\n")
+	}
+	if git {
+		a.printf("Git SSH key registered. Next: `denvstack ssh setup`.\n")
+	}
 }
 
 // checkClientPolicy asks the face for its published client policy
